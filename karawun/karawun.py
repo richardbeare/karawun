@@ -965,6 +965,11 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
 
     # Read in as float and rescale to UInt16, with rescale values
     nif = sitk.ReadImage(niftifile, sitk.sitkFloat32)
+    # check the qform
+    qformname = nif.GetMetaData('qform_code_name')
+    if qformname == 'NIFTI_XFORM_UNKNOWN':
+        raise ValueError(niftifile + ': Unknown qform code - stopping')
+    
     spacing = nif.GetSpacing()
     oMatrix = nif.GetDirection()
     imsize = nif.GetSize()
@@ -1814,6 +1819,10 @@ def find_match_im(labelfile, nidetails):
     was derived from.
     """
     nif = sitk.ReadImage(labelfile, sitk.sitkUInt8)
+    qformname = nif.GetMetaData('qform_code_name')
+    if qformname == 'NIFTI_XFORM_UNKNOWN':
+        raise ValueError(labelfile + ': Unknown qform code - stopping')
+
     spacing = nif.GetSpacing()
     oMatrix = nif.GetDirection()
     imsize = nif.GetSize()
@@ -1931,6 +1940,10 @@ def sitk_labelnifti_to_dicom(niftifile, dicomfile,
 
     # Read in as float and rescale to UInt16, with rescale values
     nif = sitk.ReadImage(niftifile, sitk.sitkUInt8)
+    qformname = nif.GetMetaData('qform_code_name')
+    if qformname == 'NIFTI_XFORM_UNKNOWN':
+        raise ValueError(niftifile + ': Unknown qform code - stopping')
+
     spacing = nif.GetSpacing()
     # oMatrix = nif.GetDirection()
     # imsize = nif.GetSize()

@@ -8,7 +8,7 @@ manipulated as 3D objects in Brainlab"""
 
 setup(
     name='karawun',
-    version='0.2.0.2',
+    version='0.2.0.5',
     packages=['karawun'],
     python_requires='>=3.6',
     package_dir={'karawun': 'karawun'},

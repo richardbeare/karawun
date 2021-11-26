@@ -22,3 +22,6 @@ from .karawun import load_trackfile             # noqa: F401
 from .karawun import save_trackfile             # noqa: F401
 from .karawun import RawToLabelImMismatch       # noqa: F401
 from .karawun import MissingUIDList             # noqa: F401
+
+from . import _version
+__version__ = _version.get_versions()['version']

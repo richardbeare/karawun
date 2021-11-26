@@ -1,4 +1,5 @@
 from setuptools import setup
+import versioneer
 
 LONG_DESCRIPTION = """Converts nifti files (raw and mask) and mrtrix tck files to DICOM format
 readable by Brainlab surgical planning and navigation systems.
@@ -8,7 +9,8 @@ manipulated as 3D objects in Brainlab"""
 
 setup(
     name='karawun',
-    version='0.2.0.5',
+    version=versioneer.get_version(),
+    cmdclass=versioneer.get_cmdclass(),
     packages=['karawun'],
     python_requires='>=3.6',
     package_dir={'karawun': 'karawun'},

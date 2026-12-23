@@ -39,11 +39,11 @@ def is_readable_file(parser, arg):
 parser = argparse.ArgumentParser(
     description=(
         "A tool for creating Brainlab compatible dicom data from "
-        "mrtrix tract files and nifti images. All image and tck"
-        "files are assumed to be aligned and will be placed into"
-        "a dicom frame of reference with the first nifti image"
-        "as the base for the reference. The alignment must be"
-        "accepted in brainlab before objects can be viewed on"
+        "mrtrix tract files and nifti images. All image and tck "
+        "files are assumed to be aligned and will be placed into "
+        "a dicom frame of reference anchored to the first nifti "
+        "image, the Reference image. The alignment must be "
+        "accepted in brainlab before objects can be viewed on "
         "all images.")
 )
 parser.add_argument("-d", "--dicom-template",
@@ -58,7 +58,12 @@ parser.add_argument("-o", "--output-dir", type=str, required=True,
 parser.add_argument("-n", "--nifti", nargs="+",
                     type=lambda x: is_readable_file(parser, x),
                     required=True,
-                    help="One or more input nifti files")
+                    help="One or more input nifti files. The first is "
+                         "the Reference image and must be greyscale. "
+                         "The others may be greyscale or colour images "
+                         "(3 components of 8-bit unsigned integers, "
+                         "e.g. RGB24 or ITK vector nifti). Other "
+                         "multi-component images are rejected.")
 
 parser.add_argument("-t", "--tract-files", nargs="+",
                     type=lambda x: is_readable_file(parser, x),

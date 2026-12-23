@@ -22,6 +22,11 @@ import time
 import os
 import hashlib
 import json
+import subprocess
+import sys
+import numpy as np
+import pydicom
+import SimpleITK as sitk
 
 import karawun.karawun
 from pathlib import Path, PurePosixPath
@@ -210,3 +215,258 @@ def test_create_baseline_shaA(dcm_uuid, localtime, tmp_path):
 def test_create_baseline_shaB(dcm_uuid, localtime, tmp_path):
     label_converter(tmp_path)
     mkSha(tmp_path, "seg_sha512.json")
+
+
+# Colour images
+def colour_converter(targetd):
+    test_data = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'Data')
+    t1dcm = os.path.join(test_data, "Dicom",
+                         ("1.3.12.2.1107.5.2.43."
+                          "167031.2019040213095021814319052.dcm"))
+    MR = ['T1brain.nii.gz', 'T1brain_words.nii.gz']
+    MR = [os.path.join(test_data, "Tractography", nii) for nii in MR]
+    karawun.import_tractography_study(origdcm=t1dcm,
+                                      niftifiles=MR,
+                                      tckfiles=None,
+                                      labelfiles=None,
+                                      destdir=targetd)
+    return MR
+
+
+def read_series(folder):
+    files = sorted(os.listdir(folder))
+    return [pydicom.dcmread(os.path.join(folder, f)) for f in files]
+
+
+def test_colour_image_becomes_colour_dicom_series(tmp_path):
+    MR = colour_converter(tmp_path)
+    reference = read_series(os.path.join(tmp_path, "T1brain"))
+    colour = read_series(os.path.join(tmp_path, "T1brain_words"))
+
+    assert len(colour) == len(reference)
+
+    # Colour pixel encoding, as required for RGB dicom
+    for ds in colour:
+        assert ds.SamplesPerPixel == 3
+        assert ds.PhotometricInterpretation == "RGB"
+        assert ds.PlanarConfiguration == 0
+        assert ds.BitsAllocated == 8
+        assert ds.BitsStored == 8
+        assert ds.HighBit == 7
+        assert ds.PixelRepresentation == 0
+        for absent in ["RescaleSlope", "RescaleIntercept", "RescaleType",
+                       "WindowCenter", "WindowWidth",
+                       "SmallestImagePixelValue",
+                       "LargestImagePixelValue"]:
+            assert absent not in ds, absent
+
+    # Same study, frame of reference and geometry as the Reference image.
+    # The two nifti files share voxel geometry, but their headers differ
+    # in float precision, so compare within karawun's geometry matching
+    # tolerance (as used to match label images to images)
+    def same_geometry(a, b):
+        np.testing.assert_allclose(np.array(a, dtype=float),
+                                   np.array(b, dtype=float),
+                                   rtol=0, atol=1e-4)
+
+    for ref, col in zip(reference, colour):
+        assert col.StudyInstanceUID == ref.StudyInstanceUID
+        assert col.FrameOfReferenceUID == ref.FrameOfReferenceUID
+        assert col.SeriesInstanceUID != ref.SeriesInstanceUID
+        same_geometry(col.ImagePositionPatient, ref.ImagePositionPatient)
+        same_geometry(col.ImageOrientationPatient,
+                      ref.ImageOrientationPatient)
+        same_geometry(col.PixelSpacing, ref.PixelSpacing)
+        same_geometry([col.SliceThickness], [ref.SliceThickness])
+        assert (col.Rows, col.Columns) == (ref.Rows, ref.Columns)
+
+    # Pixel values are the unscaled RGB voxels of the nifti.
+    # The test image is isotropic, so slices run along the smallest
+    # dimension (x, sagittal): voxel array is indexed [z, y, x, rgb]
+    voxels = sitk.GetArrayFromImage(sitk.ReadImage(MR[1]))
+    assert voxels.shape[0:3] == (189, 282, 176)
+    for idx in [0, 60, 88, 120, 175]:
+        np.testing.assert_array_equal(colour[idx].pixel_array,
+                                      voxels[:, :, idx, :])
+
+
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_conv_colour(dcm_uuid, localtime, tmp_path):
+    baselineshaf = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'Baseline',
+        "colour_sha512.json")
+
+    assert os.path.exists(baselineshaf), \
+        ("Missing json file - run pytest --runcreatebaseline "
+         "-k test_create_baseline_shaC")
+    colour_converter(tmp_path)
+    this_sha512 = get_all_sha512(tmp_path)
+    with open(baselineshaf) as f:
+        baselinesha = json.loads(f.read())
+    assert baselinesha == this_sha512
+
+
+@pytest.mark.createbaseline
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_create_baseline_shaC(dcm_uuid, localtime, tmp_path):
+    colour_converter(tmp_path)
+    mkSha(tmp_path, "colour_sha512.json")
+
+
+TEMPLATE_DCM = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'Data', "Dicom",
+    "1.3.12.2.1107.5.2.43.167031.2019040213095021814319052.dcm")
+TRACTOGRAPHY = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'Data', "Tractography")
+
+
+def test_colour_reference_image_is_rejected_before_any_output(tmp_path):
+    outdir = tmp_path / "out"
+    MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
+          ['T1brain_words.nii.gz', 'T1brain.nii.gz']]
+    with pytest.raises(karawun.karawun.ColourReferenceImage) as err:
+        karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
+                                          niftifiles=MR,
+                                          tckfiles=None,
+                                          labelfiles=None,
+                                          destdir=str(outdir))
+    assert "T1brain_words.nii.gz" in str(err.value)
+    assert not outdir.exists() or list(outdir.iterdir()) == []
+
+
+def test_unsupported_multi_component_image_is_rejected_before_any_output(
+        tmp_path):
+    # A 3 component float image, such as a DEC map, is not a Colour image
+    vector = sitk.Image([8, 8, 8], sitk.sitkVectorFloat32, 3)
+    vector_file = str(tmp_path / "dec_map.nii.gz")
+    sitk.WriteImage(vector, vector_file)
+
+    outdir = tmp_path / "out"
+    MR = [os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), vector_file]
+    with pytest.raises(
+            karawun.karawun.UnsupportedMultiComponentImage) as err:
+        karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
+                                          niftifiles=MR,
+                                          tckfiles=None,
+                                          labelfiles=None,
+                                          destdir=str(outdir))
+    message = str(err.value)
+    assert "dec_map.nii.gz" in message
+    assert "32-bit float" in message
+    assert not outdir.exists() or list(outdir.iterdir()) == []
+
+
+def test_cli_reports_colour_reference_image_without_traceback(tmp_path):
+    MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
+          ['T1brain_words.nii.gz', 'T1brain.nii.gz']]
+    cli = ("import sys; from karawun.commandline import "
+           "import_tractography_cl; sys.exit(import_tractography_cl())")
+    result = subprocess.run(
+        [sys.executable, "-c", cli, "-d", TEMPLATE_DCM,
+         "-o", str(tmp_path / "out"), "-n"] + MR,
+        capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "Reference image" in result.stdout
+    assert "T1brain_words.nii.gz" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_label_image_can_match_a_colour_image(tmp_path):
+    # words.nii.gz matches only the geometry of T1brain_words;
+    # FAbrain (the Reference image) has a different geometry
+    MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
+          ['FAbrain.nii.gz', 'T1brain_words.nii.gz']]
+    LAB = [os.path.join(TRACTOGRAPHY, 'words.nii.gz')]
+    karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
+                                      niftifiles=MR,
+                                      tckfiles=None,
+                                      labelfiles=LAB,
+                                      destdir=str(tmp_path))
+    colour = read_series(os.path.join(tmp_path, "T1brain_words"))
+    seg = pydicom.dcmread(os.path.join(tmp_path, "words", "LB.dcm"))
+
+    referenced = seg.ReferencedSeriesSequence[0]
+    assert referenced.SeriesInstanceUID == colour[0].SeriesInstanceUID
+    assert ([r.ReferencedSOPInstanceUID
+             for r in referenced.ReferencedInstanceSequence] ==
+            [c.SOPInstanceUID for c in colour])
+    assert seg.FrameOfReferenceUID == colour[0].FrameOfReferenceUID
+    assert seg.SamplesPerPixel == 1
+    assert seg.PhotometricInterpretation == "MONOCHROME2"
+
+
+def convert_reference_only(outdir):
+    karawun.import_tractography_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz')],
+        tckfiles=None, labelfiles=None, destdir=str(outdir))
+    return read_series(os.path.join(outdir, "T1brain"))
+
+
+def test_colour_image_can_be_appended_to_a_study(tmp_path):
+    existing = convert_reference_only(tmp_path / "study")
+    karawun.karawun.append_imaging_study(
+        origdcmfolder=str(tmp_path / "study" / "T1brain"),
+        niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain_words.nii.gz')],
+        studystart=5, destdir=str(tmp_path / "appended"))
+    colour = read_series(os.path.join(tmp_path, "appended", "T1brain_words"))
+
+    assert len(colour) == len(existing)
+    for ds in colour:
+        assert ds.SamplesPerPixel == 3
+        assert ds.PhotometricInterpretation == "RGB"
+        assert ds.BitsAllocated == 8
+        assert "RescaleSlope" not in ds
+        assert ds.StudyInstanceUID == existing[0].StudyInstanceUID
+        assert ds.FrameOfReferenceUID == existing[0].FrameOfReferenceUID
+        assert ds.SeriesInstanceUID != existing[0].SeriesInstanceUID
+
+
+def test_unsupported_multi_component_image_is_not_appended(tmp_path):
+    convert_reference_only(tmp_path / "study")
+    vector = sitk.Image([8, 8, 8], sitk.sitkVectorFloat32, 3)
+    vector_file = str(tmp_path / "dec_map.nii.gz")
+    sitk.WriteImage(vector, vector_file)
+
+    appended = tmp_path / "appended"
+    with pytest.raises(
+            karawun.karawun.UnsupportedMultiComponentImage) as err:
+        karawun.karawun.append_imaging_study(
+            origdcmfolder=str(tmp_path / "study" / "T1brain"),
+            niftifiles=[vector_file], studystart=5, destdir=str(appended))
+    assert "dec_map.nii.gz" in str(err.value)
+    assert not appended.exists() or list(appended.iterdir()) == []
+
+
+def test_greyscale_image_appended_from_colour_series_stays_greyscale(
+        tmp_path):
+    colour_converter(tmp_path / "study")
+    karawun.karawun.append_imaging_study(
+        origdcmfolder=str(tmp_path / "study" / "T1brain_words"),
+        niftifiles=[os.path.join(TRACTOGRAPHY, 'FAbrain.nii.gz')],
+        studystart=5, destdir=str(tmp_path / "appended"))
+    grey = read_series(os.path.join(tmp_path, "appended", "FAbrain"))
+
+    for ds in grey:
+        assert ds.SamplesPerPixel == 1
+        assert ds.PhotometricInterpretation == "MONOCHROME2"
+        assert ds.BitsAllocated == 16
+        assert ds.BitsStored == 16
+        assert ds.PixelRepresentation == 0
+        assert "PlanarConfiguration" not in ds
+        assert "RescaleSlope" in ds
+
+
+def test_cli_help_explains_colour_images_and_reference_image():
+    cli = ("import sys; from karawun.commandline import "
+           "import_tractography_cl; sys.exit(import_tractography_cl())")
+    result = subprocess.run([sys.executable, "-c", cli, "--help"],
+                            capture_output=True, text=True)
+    assert result.returncode == 0
+    help_text = " ".join(result.stdout.split()).lower()
+    assert "colour" in help_text
+    assert "reference image" in help_text
+    assert "greyscale" in help_text

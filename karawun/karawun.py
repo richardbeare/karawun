@@ -92,6 +92,17 @@ class RawToLabelImMismatch(Error):
     pass
 
 
+class ColourReferenceImage(Error):
+    """Raised when the Reference image (first nifti) is a Colour image"""
+    pass
+
+
+class UnsupportedMultiComponentImage(Error):
+    """Raised when an image has several components per voxel but
+    is not a Colour image (3 x 8-bit unsigned)"""
+    pass
+
+
 # mrtrix tckfile stuff
 # converts the MIF datatypes
 # Bit    bitwise data
@@ -951,6 +962,100 @@ def mk_indexing_tuple(index, plane):
     raise ValueError("Invalid plane number")
 
 
+def read_native_pixel_info(niftifile):
+    """
+    Read the pixel type and component count of an image as stored
+    in the file, without loading the pixels or casting them.
+    :param niftifile: (string) path to nifti image
+    :return: dict with fields
+       pixel_id: SimpleITK pixel id of the stored pixels
+       components: number of components per pixel
+    """
+    reader = sitk.ImageFileReader()
+    reader.SetFileName(niftifile)
+    reader.ReadImageInformation()
+    return {'pixel_id': reader.GetPixelID(),
+            'components': reader.GetNumberOfComponents()}
+
+
+def is_colour_image(pixel_info):
+    """
+    A Colour image stores 3 components of 8-bit unsigned integers
+    per voxel (red, green, blue). Covers ITK vector nifti and RGB24.
+    :param pixel_info: dict from read_native_pixel_info
+    :return: True if the image is a Colour image
+    """
+    return (pixel_info['components'] == 3 and
+            pixel_info['pixel_id'] == sitk.sitkVectorUInt8)
+
+
+def set_colour_pixel_encoding_tags(thisslice):
+    """
+    Set the tags describing RGB pixel encoding in one slice of a
+    Colour image: 3 interleaved 8-bit samples, stored unscaled.
+
+    Note: MR Image Storage strictly requires MONOCHROME2. Using it
+    with RGB pixels is a deliberate deviation - it is the smallest
+    change and keeps the rest of the pipeline identical. If Brainlab
+    rejects these series, the fallback is Secondary Capture Image
+    Storage. Rescale tags are omitted because they have no meaning
+    for colour pixels - if Brainlab misbehaves without them (see
+    set_pixel_encoding_tags), revisit this first.
+    :param thisslice: pydicom dataset for the slice, modified in place
+    """
+    thisslice.SamplesPerPixel = 3
+    thisslice.PhotometricInterpretation = "RGB"
+    thisslice.PlanarConfiguration = 0
+    thisslice.BitsAllocated = 8
+    thisslice.BitsStored = 8
+    thisslice.HighBit = 7
+    thisslice.PixelRepresentation = 0
+    # Scaling and windowing don't apply to colour pixels, and must
+    # not be inherited from the template dicom
+    for keyword in ["RescaleSlope", "RescaleIntercept", "RescaleType",
+                    "WindowCenter", "WindowWidth",
+                    "SmallestImagePixelValue", "LargestImagePixelValue"]:
+        if keyword in thisslice:
+            delattr(thisslice, keyword)
+
+
+def set_pixel_encoding_tags(thisslice, origmin, origmax,
+                            RescaleInterceptDS, RescaleSlopeDS):
+    """
+    Set the tags describing how pixels are encoded in one slice:
+    bit depth, rescaling, windowing and pixel value range.
+    This is the single place where per-slice pixel encoding is set.
+
+    Greyscale slices are UInt16 with a rescale slope and intercept
+    that recover the original float values. The encoding is set
+    explicitly rather than inherited from the template dicom, which
+    may be a slice of a Colour image (e.g. when appending).
+    :param thisslice: pydicom dataset for the slice, modified in place
+    :param origmin: minimum of the original (unscaled) image
+    :param origmax: maximum of the original (unscaled) image
+    :param RescaleInterceptDS: rescale intercept, dicom DS string list
+    :param RescaleSlopeDS: rescale slope, dicom DS string list
+    """
+    thisslice.WindowCenter = DS((origmax + origmin) / 2, auto_format=True)
+    thisslice.WindowWidth = DS(origmax - origmin, auto_format=True)
+    # Rescaling is only valid for MR modality when the
+    # Pixel intensity relationship is log
+    # strange stuff happens in brainlab if these aren't present
+    thisslice.RescaleIntercept = RescaleInterceptDS
+    thisslice.RescaleSlope = RescaleSlopeDS
+    thisslice.RescaleType = "US"
+    thisslice.SmallestImagePixelValue = int(origmin)
+    thisslice.LargestImagePixelValue = int(origmax)
+    thisslice.SamplesPerPixel = 1
+    thisslice.PhotometricInterpretation = "MONOCHROME2"
+    thisslice.BitsAllocated = 16
+    thisslice.BitsStored = 16
+    thisslice.HighBit = 15
+    thisslice.PixelRepresentation = 0
+    if "PlanarConfiguration" in thisslice:
+        del thisslice.PlanarConfiguration
+
+
 def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
                         Description=None, StudyUID=None, FrameUID=None,
                         SeriesNum=None):
@@ -991,8 +1096,17 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
 
     """
 
-    # Read in as float and rescale to UInt16, with rescale values
-    nif = sitk.ReadImage(niftifile, sitk.sitkFloat32)
+    # Find out how pixels are stored before any cast, so that
+    # images can be handled according to their native type.
+    native_info = read_native_pixel_info(niftifile)
+    colour = is_colour_image(native_info)
+
+    if colour:
+        # Colour images are stored as is, without scaling
+        nif = sitk.ReadImage(niftifile)
+    else:
+        # Read in as float and rescale to UInt16, with rescale values
+        nif = sitk.ReadImage(niftifile, sitk.sitkFloat32)
     # check the qform
     qformname = nif.GetMetaData('qform_code_name')
     if qformname == 'NIFTI_XFORM_UNKNOWN':
@@ -1058,14 +1172,17 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
     os.makedirs(outdir, exist_ok=True)
 
     # scaling stuff - can't be per slice
-    scalednif_dict = scale_slice(nif)
-    nifscaled = scalednif_dict['rescaled_image']
-    gmx = scalednif_dict['origmax']
-    gmn = scalednif_dict['origmin']
-    RescaleIntercept = scalednif_dict['rescaleintercept']
-    RescaleInterceptDS = str2ds([RescaleIntercept])
-    RescaleSlope = scalednif_dict['rescaleslope']
-    RescaleSlopeDS = str2ds([RescaleSlope])
+    if colour:
+        nifscaled = nif
+    else:
+        scalednif_dict = scale_slice(nif)
+        nifscaled = scalednif_dict['rescaled_image']
+        gmx = scalednif_dict['origmax']
+        gmn = scalednif_dict['origmin']
+        RescaleIntercept = scalednif_dict['rescaleintercept']
+        RescaleInterceptDS = str2ds([RescaleIntercept])
+        RescaleSlope = scalednif_dict['rescaleslope']
+        RescaleSlopeDS = str2ds([RescaleSlope])
 
     SOPlist = list()
     filenames = list()
@@ -1081,26 +1198,15 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
         # so that the original float values can be recovered
         # U = m*SV + b , where U is read from dicom, SV is stored.
         # we need to reverse this
-        mx = gmx
-        mn = gmn
-        windowcentre = (mx + mn) / 2
-        windowwidth = (mx - mn)
         thisslice = clone_dcm_meta(t1d)
         thisslice.ImageType = "DERIVED\\SECONDARY\\OTHER"
         thisslice.SeriesTime = modification_time
         thisslice.SeriesDate = modification_date
-        thisslice.WindowCenter = DS(windowcentre, auto_format=True)
-        thisslice.WindowWidth = DS(windowwidth, auto_format=True)
-        # Rescaling is only valid for MR modality when the
-        # Pixel intensity relationship is log
-        # strange stuff happens in brainlab if these aren't present
-        thisslice.RescaleIntercept = RescaleInterceptDS
-        thisslice.RescaleSlope = RescaleSlopeDS
-        thisslice.RescaleType = "US"
-        thisslice.SmallestImagePixelValue = int(mn)
-        thisslice.LargestImagePixelValue = int(mx)
-        thisslice.BitsStored = 16
-        thisslice.HighBit = 15
+        if colour:
+            set_colour_pixel_encoding_tags(thisslice)
+        else:
+            set_pixel_encoding_tags(thisslice, gmn, gmx,
+                                    RescaleInterceptDS, RescaleSlopeDS)
 
         thisslice.InstanceNumber = i + 1
         # Size stuff
@@ -1131,7 +1237,8 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
 
     return {'SOPlist': SOPlist, 'dcm': t1d,
             'dcmfiles': filenames, 'spacing': nif.GetSpacing(),
-            'size': imsize, 'matrix': oMatrix}
+            'size': imsize, 'matrix': oMatrix,
+            'pixel_info': native_info}
 
 
 ##################################################################
@@ -2119,6 +2226,36 @@ def sitk_labelnifti_to_dicom(niftifile, dicomfile,
 # Driver scripts to import collections of nifti and tract files
 
 
+def check_supported_image(niftifile):
+    """
+    Images must be greyscale (one component per voxel) or Colour
+    images. Anything else would be silently converted to grey.
+    :param niftifile: (string) path to nifti image
+    """
+    info = read_native_pixel_info(niftifile)
+    if info['components'] > 1 and not is_colour_image(info):
+        raise UnsupportedMultiComponentImage(
+            "{}: pixel type is {} with {} components. Only greyscale "
+            "images and colour images with 3 components of 8-bit "
+            "unsigned integers are supported.".format(
+                niftifile, sitk.GetPixelIDValueAsString(info['pixel_id']),
+                info['components']))
+
+
+def check_reference_image(niftifile):
+    """
+    The Reference image anchors the frame of reference, tracts and
+    label images, so it must be greyscale.
+    :param niftifile: (string) path to the Reference image
+    """
+    if is_colour_image(read_native_pixel_info(niftifile)):
+        raise ColourReferenceImage(
+            niftifile + ": the first nifti image is the Reference image, "
+            "which tracts and label images are anchored to. It must be "
+            "greyscale, but this is a colour image. Supply a greyscale "
+            "image first.")
+
+
 def import_tractography_study(origdcm, niftifiles,
                               tckfiles, labelfiles=None,
                               destdir="./",
@@ -2140,6 +2277,11 @@ def import_tractography_study(origdcm, niftifiles,
     if none.
     :return:
     """
+
+    # Check inputs before writing anything
+    for niftifile in niftifiles:
+        check_supported_image(niftifile)
+    check_reference_image(niftifiles[0])
 
     # Generate a studyID
     if StudyUID is None:
@@ -2257,6 +2399,11 @@ def append_imaging_study(origdcmfolder, niftifiles, studystart,
     :param destdir: target folder
     :return: list of details of conversion.
     """
+    # Check inputs before writing anything. There is no Reference
+    # image here, so any appended image may be a Colour image.
+    for niftifile in niftifiles:
+        check_supported_image(niftifile)
+
     n_bn = [os.path.basename(x) for x in niftifiles]
     n_cn = [os.path.splitext(x)[0] for x in n_bn]
     n_cn = [os.path.splitext(x)[0] for x in n_cn]

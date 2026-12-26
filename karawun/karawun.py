@@ -989,10 +989,62 @@ def is_colour_image(pixel_info):
             pixel_info['pixel_id'] == sitk.sitkVectorUInt8)
 
 
-def set_colour_pixel_encoding_tags(thisslice):
+class GreyscaleEncoding:
     """
-    Set the tags describing RGB pixel encoding in one slice of a
-    Colour image: 3 interleaved 8-bit samples, stored unscaled.
+    How the pixels of a greyscale image are stored: rescaled to UInt16,
+    with a rescale slope and intercept that recover the original float
+    values. The scaling is worked out once, over the whole image.
+
+    The encoding is set explicitly rather than inherited from the
+    template dicom, which may be a slice of a Colour image (e.g. when
+    appending).
+    """
+
+    def __init__(self, image):
+        """
+        :param image: floating point, 3D SimpleITK image
+        """
+        scaled = scale_slice(image)
+        # Stored values SV recover the original U = m*SV + b
+        self.image = scaled['rescaled_image']
+        self.origmin = scaled['origmin']
+        self.origmax = scaled['origmax']
+        self.rescale_intercept = str2ds([scaled['rescaleintercept']])
+        self.rescale_slope = str2ds([scaled['rescaleslope']])
+
+    def set_slice_tags(self, thisslice):
+        """
+        Set the tags describing pixel encoding in one slice: bit depth,
+        rescaling, windowing and pixel value range.
+        :param thisslice: pydicom dataset for the slice, modified in place
+        """
+        origmin = self.origmin
+        origmax = self.origmax
+        thisslice.WindowCenter = DS((origmax + origmin) / 2,
+                                    auto_format=True)
+        thisslice.WindowWidth = DS(origmax - origmin, auto_format=True)
+        # Rescaling is only valid for MR modality when the
+        # Pixel intensity relationship is log
+        # strange stuff happens in brainlab if these aren't present
+        thisslice.RescaleIntercept = self.rescale_intercept
+        thisslice.RescaleSlope = self.rescale_slope
+        thisslice.RescaleType = "US"
+        thisslice.SmallestImagePixelValue = int(origmin)
+        thisslice.LargestImagePixelValue = int(origmax)
+        thisslice.SamplesPerPixel = 1
+        thisslice.PhotometricInterpretation = "MONOCHROME2"
+        thisslice.BitsAllocated = 16
+        thisslice.BitsStored = 16
+        thisslice.HighBit = 15
+        thisslice.PixelRepresentation = 0
+        if "PlanarConfiguration" in thisslice:
+            del thisslice.PlanarConfiguration
+
+
+class ColourEncoding:
+    """
+    How the pixels of a Colour image are stored: 3 interleaved 8-bit
+    samples (red, green, blue), unscaled.
 
     Note: MR Image Storage strictly requires MONOCHROME2. Using it
     with RGB pixels is a deliberate deviation - it is the smallest
@@ -1000,60 +1052,178 @@ def set_colour_pixel_encoding_tags(thisslice):
     rejects these series, the fallback is Secondary Capture Image
     Storage. Rescale tags are omitted because they have no meaning
     for colour pixels - if Brainlab misbehaves without them (see
-    set_greyscale_pixel_encoding_tags), revisit this first.
-    :param thisslice: pydicom dataset for the slice, modified in place
+    GreyscaleEncoding), revisit this first.
     """
-    thisslice.SamplesPerPixel = 3
-    thisslice.PhotometricInterpretation = "RGB"
-    thisslice.PlanarConfiguration = 0
-    thisslice.BitsAllocated = 8
-    thisslice.BitsStored = 8
-    thisslice.HighBit = 7
-    thisslice.PixelRepresentation = 0
-    # Scaling and windowing don't apply to colour pixels, and must
-    # not be inherited from the template dicom
-    for keyword in ["RescaleSlope", "RescaleIntercept", "RescaleType",
-                    "WindowCenter", "WindowWidth",
-                    "SmallestImagePixelValue", "LargestImagePixelValue"]:
-        if keyword in thisslice:
-            delattr(thisslice, keyword)
+
+    def __init__(self, image):
+        """
+        :param image: 3 component, 8-bit unsigned, 3D SimpleITK image
+        """
+        self.image = image
+
+    def set_slice_tags(self, thisslice):
+        """
+        Set the tags describing RGB pixel encoding in one slice.
+        :param thisslice: pydicom dataset for the slice, modified in place
+        """
+        thisslice.SamplesPerPixel = 3
+        thisslice.PhotometricInterpretation = "RGB"
+        thisslice.PlanarConfiguration = 0
+        thisslice.BitsAllocated = 8
+        thisslice.BitsStored = 8
+        thisslice.HighBit = 7
+        thisslice.PixelRepresentation = 0
+        # Scaling and windowing don't apply to colour pixels, and must
+        # not be inherited from the template dicom
+        for keyword in ["RescaleSlope", "RescaleIntercept", "RescaleType",
+                        "WindowCenter", "WindowWidth",
+                        "SmallestImagePixelValue",
+                        "LargestImagePixelValue"]:
+            if keyword in thisslice:
+                delattr(thisslice, keyword)
 
 
-def set_greyscale_pixel_encoding_tags(thisslice, origmin, origmax,
-                                      RescaleInterceptDS, RescaleSlopeDS):
+def read_image_encoding(niftifile):
     """
-    Set the tags describing how pixels are encoded in one slice of a
-    greyscale image: bit depth, rescaling, windowing and pixel value
-    range.
+    Read a nifti image and work out how its pixels will be stored.
+    Colour images are read as they are; other images are read as float
+    and rescaled to UInt16.
+    :param niftifile: (string) path to nifti image
+    :return: a GreyscaleEncoding or ColourEncoding. Its image keeps
+        the geometry (origin, spacing, direction) of the nifti image.
+    """
+    # Find out how pixels are stored before any cast, so that
+    # images can be handled according to their native type.
+    colour = is_colour_image(read_native_pixel_info(niftifile))
 
-    Greyscale slices are UInt16 with a rescale slope and intercept
-    that recover the original float values. The encoding is set
-    explicitly rather than inherited from the template dicom, which
-    may be a slice of a Colour image (e.g. when appending).
-    :param thisslice: pydicom dataset for the slice, modified in place
-    :param origmin: minimum of the original (unscaled) image
-    :param origmax: maximum of the original (unscaled) image
-    :param RescaleInterceptDS: rescale intercept, dicom DS string list
-    :param RescaleSlopeDS: rescale slope, dicom DS string list
+    if colour:
+        nif = sitk.ReadImage(niftifile)
+    else:
+        nif = sitk.ReadImage(niftifile, sitk.sitkFloat32)
+    # check the qform
+    qformname = nif.GetMetaData('qform_code_name')
+    if qformname == 'NIFTI_XFORM_UNKNOWN':
+        raise ValueError(niftifile + ': Unknown qform code - stopping')
+
+    if len(nif.GetSpacing()) > 3:
+        raise ValueError(niftifile + ': Higher than 3D nifti file - stopping')
+
+    if colour:
+        return ColourEncoding(nif)
+    return GreyscaleEncoding(nif)
+
+
+class SliceGeometry:
     """
-    thisslice.WindowCenter = DS((origmax + origmin) / 2, auto_format=True)
-    thisslice.WindowWidth = DS(origmax - origmin, auto_format=True)
-    # Rescaling is only valid for MR modality when the
-    # Pixel intensity relationship is log
-    # strange stuff happens in brainlab if these aren't present
-    thisslice.RescaleIntercept = RescaleInterceptDS
-    thisslice.RescaleSlope = RescaleSlopeDS
-    thisslice.RescaleType = "US"
-    thisslice.SmallestImagePixelValue = int(origmin)
-    thisslice.LargestImagePixelValue = int(origmax)
-    thisslice.SamplesPerPixel = 1
-    thisslice.PhotometricInterpretation = "MONOCHROME2"
-    thisslice.BitsAllocated = 16
-    thisslice.BitsStored = 16
-    thisslice.HighBit = 15
-    thisslice.PixelRepresentation = 0
-    if "PlanarConfiguration" in thisslice:
-        del thisslice.PlanarConfiguration
+    How a 3D image is cut into 2D dicom slices, and where each slice
+    lies in patient space.
+
+    Brainlab doesn't cope with dicoms with anisotropic voxels
+    within slice. Dicoms we acquire are always isotropic within
+    slice, so the slice plane is chosen automatically (see
+    check_isotropy).
+
+    Here is the selection, if in MNI orientation to start with.
+    Axial planes : nif[:,:,i], direction = list(k[:,0:2].transpose().ravel())
+    Sagittal planes: nif[i,:,:]
+    coronal planes: nif[:,i,:]
+    """
+
+    def __init__(self, image):
+        """
+        :param image: 3D SimpleITK image
+        :raises ValueError: if no plane has isotropic voxels
+        """
+        self._image = image
+        # figure out which plane to write. Aiming for isotropic within
+        # plane. If image is isotropic, should use minimum number of planes
+        self.plane = check_isotropy(image)
+        in_plane = [0, 1, 2]
+        in_plane.remove(self.plane)
+
+        imsize = image.GetSize()
+        self.slice_count = imsize[self.plane]
+        self.rows = int(imsize[in_plane[1]])
+        self.columns = int(imsize[in_plane[0]])
+
+        # Columns of this matrix contain the direction cosines
+        # matrix is stored in rows
+        self.orientation = str2ds(get_direction(image, self.plane))
+        sp = str2ds(image.GetSpacing())
+        self.pixel_spacing = [sp[i] for i in in_plane]
+        self.slice_thickness = sp[self.plane]
+
+    def slice_pixels(self, image, i):
+        """
+        :param image: 3D SimpleITK image with this geometry
+        :param i: slice number
+        :return: numpy array of slice i, indexed [row, column(, sample)]
+        """
+        return sitk.GetArrayFromImage(
+            image[mk_indexing_tuple(i, self.plane)])
+
+    def slice_position(self, i):
+        """
+        :param i: slice number
+        :return: patient position of the first voxel of slice i,
+            dicom DS string list
+        """
+        corner = [0, 0, 0]
+        corner[self.plane] = i
+        return str2ds(self._image.TransformIndexToPhysicalPoint(corner))
+
+
+def write_single_frame_series(encoding, geometry, t1d, dcmprefix, outdir,
+                              FrameUID=None):
+    """
+    Write an image as a series of single-frame dicom slices.
+    :param encoding: GreyscaleEncoding or ColourEncoding of the image
+    :param geometry: SliceGeometry of the image
+    :param t1d: pydicom dataset with the series-level tags, cloned
+        for each slice
+    :param dcmprefix: (string) prefix for output filenames.
+                  _slicenum.dcm will be appended
+    :param outdir: (string) target directory, must exist
+    :param FrameUID: (string) a UID that should be common for all
+                 dicoms in a common space
+    :return: (SOP instance UIDs, file names) of the slices
+    """
+    modification_time = time.strftime("%H%M%S", time.localtime())
+    modification_date = time.strftime("%Y%m%d", time.localtime())
+
+    SOPlist = list()
+    filenames = list()
+
+    for i in range(geometry.slice_count):
+        thisslice = clone_dcm_meta(t1d)
+        thisslice.ImageType = "DERIVED\\SECONDARY\\OTHER"
+        thisslice.SeriesTime = modification_time
+        thisslice.SeriesDate = modification_date
+        encoding.set_slice_tags(thisslice)
+
+        thisslice.InstanceNumber = i + 1
+        # Size stuff
+        thisslice.Rows = geometry.rows
+        thisslice.Columns = geometry.columns
+        # Position/Orientation
+        thisslice.ImagePositionPatient = geometry.slice_position(i)
+        thisslice.ImageOrientationPatient = geometry.orientation
+        thisslice.PixelSpacing = geometry.pixel_spacing
+        thisslice.SliceThickness = geometry.slice_thickness
+        if FrameUID is not None:
+            thisslice.FrameOfReferenceUID = FrameUID
+
+        # Finally - pixel data
+        P = geometry.slice_pixels(encoding.image, i)
+        thisslice.PixelData = P.tobytes()
+        fname = dcmprefix + "_" + format(i, "04") + ".dcm"
+        fname = os.path.join(outdir, fname)
+        pydi.filewriter.dcmwrite(fname, thisslice,
+                                 enforce_file_format=True)
+        SOPlist.append(thisslice.SOPInstanceUID)
+        filenames.append(fname)
+
+    return SOPlist, filenames
 
 
 def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
@@ -1083,66 +1253,17 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
      apply scaling, because they aren't
      part of the MRImage standard. Need to decide what
      to do with this.
-
-     Brainlab doesn't cope with dicoms with anisotropic voxels
-     within slice. Dicoms we acquire are always isotropic within
-     slice, so attempt to figure out automatically which planes to
-     write.
-
-     Here is the selection, if in MNI orientation to start with.
-     Axial planes : nif[:,:,i], direction = list(k[:,0:2].transpose().ravel())
-     Sagittal planes: nif[i,:,:]
-     coronal planes: nif[:,i,:]
-
     """
 
-    # Find out how pixels are stored before any cast, so that
-    # images can be handled according to their native type.
-    native_info = read_native_pixel_info(niftifile)
-    colour = is_colour_image(native_info)
-
-    if colour:
-        # Colour images are stored as is, without scaling
-        nif = sitk.ReadImage(niftifile)
-    else:
-        # Read in as float and rescale to UInt16, with rescale values
-        nif = sitk.ReadImage(niftifile, sitk.sitkFloat32)
-    # check the qform
-    qformname = nif.GetMetaData('qform_code_name')
-    if qformname == 'NIFTI_XFORM_UNKNOWN':
-        raise ValueError(niftifile + ': Unknown qform code - stopping')
-
-    spacing = nif.GetSpacing()
-    oMatrix = nif.GetDirection()
-    imsize = nif.GetSize()
-
-    if len(spacing) > 3:
-        raise ValueError(niftifile + ': Higher than 3D nifti file - stopping')
-
-    # figure out which plane to write. Aiming for isotropic within plane
-    # If image is isotropic, should use minimum number of planes
+    encoding = read_image_encoding(niftifile)
     try:
-        isoidx = check_isotropy(nif)
+        geometry = SliceGeometry(encoding.image)
     except ValueError:
         print("Error processing " + niftifile)
         raise
 
-    otheridx = [0, 1, 2]
-    otheridx.remove(isoidx)
     # Load the sample dicom
     t1d = pydi.dcmread(dicomfile)
-
-    modification_time = time.strftime("%H%M%S", time.localtime())
-    modification_date = time.strftime("%Y%m%d", time.localtime())
-
-    # Columns of this matrix contain the direction cosines
-    # matrix is stored in rows
-    direction = get_direction(nif, isoidx)
-    direction = str2ds(direction)
-    sp = nif.GetSpacing()
-    sp = str2ds(sp)
-    spacing = [sp[i] for i in otheridx]
-    slthickness = sp[isoidx]
 
     # fields we don't want to copy
     # Rescale intercept, Rescale slope
@@ -1171,74 +1292,13 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
     # Create the output folder
     os.makedirs(outdir, exist_ok=True)
 
-    # scaling stuff - can't be per slice
-    if colour:
-        nifscaled = nif
-    else:
-        scalednif_dict = scale_slice(nif)
-        nifscaled = scalednif_dict['rescaled_image']
-        gmx = scalednif_dict['origmax']
-        gmn = scalednif_dict['origmin']
-        RescaleIntercept = scalednif_dict['rescaleintercept']
-        RescaleInterceptDS = str2ds([RescaleIntercept])
-        RescaleSlope = scalednif_dict['rescaleslope']
-        RescaleSlopeDS = str2ds([RescaleSlope])
+    SOPlist, filenames = write_single_frame_series(
+        encoding, geometry, t1d, dcmprefix, outdir, FrameUID=FrameUID)
 
-    SOPlist = list()
-    filenames = list()
-
-    for i in range(imsize[isoidx]):
-        # Extract a single slice
-        # Query the 3D version to sort out orientation etc
-        # image_slice = nifscaled[:,:,i]
-        selector = mk_indexing_tuple(i, isoidx)
-        image_slice = nifscaled[selector]
-        # The input is float, but we need to scale it to Int16 and
-        # store the rescale and offset values in the dicom
-        # so that the original float values can be recovered
-        # U = m*SV + b , where U is read from dicom, SV is stored.
-        # we need to reverse this
-        thisslice = clone_dcm_meta(t1d)
-        thisslice.ImageType = "DERIVED\\SECONDARY\\OTHER"
-        thisslice.SeriesTime = modification_time
-        thisslice.SeriesDate = modification_date
-        if colour:
-            set_colour_pixel_encoding_tags(thisslice)
-        else:
-            set_greyscale_pixel_encoding_tags(thisslice, gmn, gmx,
-                                              RescaleInterceptDS,
-                                              RescaleSlopeDS)
-
-        thisslice.InstanceNumber = i + 1
-        # Size stuff
-        thisslice.Rows = int(imsize[otheridx[1]])
-        thisslice.Columns = int(imsize[otheridx[0]])
-        # Position/Orientation
-        # plane selection
-        corner = [0, 0, 0]
-        corner[isoidx] = i
-        origin = nif.TransformIndexToPhysicalPoint(corner)
-        origin = str2ds(origin)
-        thisslice.ImagePositionPatient = origin
-        thisslice.ImageOrientationPatient = direction
-        thisslice.PixelSpacing = spacing
-        thisslice.SliceThickness = slthickness
-        if FrameUID is not None:
-            thisslice.FrameOfReferenceUID = FrameUID
-
-        # Finally - pixel data
-        P = sitk.GetArrayFromImage(image_slice)
-        thisslice.PixelData = P.tobytes()
-        fname = dcmprefix + "_" + format(i, "04") + ".dcm"
-        fname = os.path.join(outdir, fname)
-        pydi.filewriter.dcmwrite(fname, thisslice,
-                                 enforce_file_format=True)
-        SOPlist.append(thisslice.SOPInstanceUID)
-        filenames.append(fname)
-
+    image = encoding.image
     return {'SOPlist': SOPlist, 'dcm': t1d,
-            'dcmfiles': filenames, 'spacing': nif.GetSpacing(),
-            'size': imsize, 'matrix': oMatrix}
+            'dcmfiles': filenames, 'spacing': image.GetSpacing(),
+            'size': image.GetSize(), 'matrix': image.GetDirection()}
 
 
 ##################################################################

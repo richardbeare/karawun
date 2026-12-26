@@ -721,3 +721,128 @@ def test_workup_to_dicom_cli_reports_errors_without_traceback(tmp_path):
     assert "Reference image" in result.stdout
     assert len(result.stdout.strip().splitlines()) == 1
     assert "Traceback" not in result.stdout + result.stderr
+
+
+def write_tck(path, method, mrtrix_version="3.0.4",
+              streamlines=([[0, 0, 0], [1, 2, 3]],)):
+    """
+    Write a tiny mrtrix .tck file byte by byte, following the mrtrix
+    format: a text header ending in END, then float32 x, y, z points,
+    a NaN triple after each streamline and an Inf triple at the end.
+    :param method: the header's method, or None to leave it out
+    """
+    header = ["mrtrix tracks"]
+    if method is not None:
+        header.append("method: " + method)
+    header += ["mrtrix_version: " + mrtrix_version,
+               "datatype: Float32LE",
+               "count: " + str(len(streamlines))]
+    # The data starts after "file: . <offset>\nEND\n"; pad to a
+    # fixed width so the offset doesn't change its own length
+    text = "\n".join(header) + "\n"
+    offset = len(text) + len("file: . 0000\nEND\n")
+    text += "file: . {:04d}\nEND\n".format(offset)
+    data = []
+    for streamline in streamlines:
+        data += [p for point in streamline for p in point]
+        data += [np.nan] * 3
+    data += [np.inf] * 3
+    with open(path, "wb") as f:
+        f.write(text.encode())
+        f.write(np.array(data, dtype='<f4').tobytes())
+    return str(path)
+
+
+def convert_workup_tracts(outdir, tckfiles):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz')],
+        tckfiles=tckfiles, labelfiles=None, destdir=str(outdir))
+
+
+@pytest.mark.parametrize("method, family, model", [
+    ("iFOD1", ("113212", "DCM", "Probabilistic"),
+     ("113238", "DCM", "Spherical Deconvolution")),
+    ("SD_STREAM", ("113211", "DCM", "Deterministic"),
+     ("113238", "DCM", "Spherical Deconvolution")),
+    ("Tensor_Det", ("113211", "DCM", "Deterministic"),
+     ("113231", "DCM", "Single Tensor")),
+    ("Tensor_Prob", ("113212", "DCM", "Probabilistic"),
+     ("113231", "DCM", "Single Tensor")),
+])
+def test_tracking_method_is_coded_from_the_tck_header(
+        tmp_path, method, family, model):
+    tck = write_tck(tmp_path / "tract.tck", method, mrtrix_version="3.0.4")
+    convert_workup_tracts(tmp_path / "out", [tck])
+    trackset = pydicom.dcmread(
+        tmp_path / "out" / "tract" / "TR_00.dcm").TrackSetSequence[0]
+
+    algorithm = trackset.TrackingAlgorithmIdentificationSequence[0]
+    assert ([code(c) for c in algorithm.AlgorithmFamilyCodeSequence] ==
+            [family])
+    assert algorithm.AlgorithmName == method
+    assert algorithm.AlgorithmVersion == "3.0.4"
+    assert ([code(c) for c in trackset.DiffusionModelCodeSequence] ==
+            [model])
+
+
+@pytest.mark.parametrize("method", ["FACT", None])
+def test_unknown_or_missing_tracking_method_is_rejected_before_any_output(
+        tmp_path, method):
+    good = write_tck(tmp_path / "good.tck", "iFOD2")
+    bad = write_tck(tmp_path / "mystery.tck", method)
+    outdir = tmp_path / "out"
+    with pytest.raises(karawun.UnknownTrackingMethod) as err:
+        convert_workup_tracts(outdir, [good, bad])
+    assert "mystery.tck" in str(err.value)
+    assert_no_output(outdir)
+
+
+def test_workup_to_dicom_cli_reports_unknown_tracking_method_in_one_line(
+        tmp_path):
+    bad = write_tck(tmp_path / "mystery.tck", "FACT")
+    result = run_workup_to_dicom_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(tmp_path / "out"),
+         "-n", os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), "-t", bad])
+    assert result.returncode != 0
+    assert len(result.stdout.strip().splitlines()) == 1
+    assert "mystery.tck" in result.stdout
+    assert "FACT" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_each_tract_file_becomes_its_own_labelled_object_in_order(tmp_path):
+    convert_workup_tracts(
+        tmp_path, [os.path.join(TRACTOGRAPHY, tck) for tck in
+                   ['Left_PT_final.tck', 'Right_PT_final.tck']])
+    tracts = [pydicom.dcmread(tmp_path / name / "TR_00.dcm")
+              for name in ["Left_PT_final", "Right_PT_final"]]
+
+    assert [t.TrackSetSequence[0].TrackSetLabel for t in tracts] == \
+        ["Left_PT_final", "Right_PT_final"]
+    assert [len(t.TrackSetSequence) for t in tracts] == [1, 1]
+    # one image, so the tracts are series 777 + 0 + 1 + 10 and 789
+    assert [t.SeriesNumber for t in tracts] == [788, 789]
+    assert tracts[0].SeriesInstanceUID != tracts[1].SeriesInstanceUID
+    assert tracts[0].SOPInstanceUID != tracts[1].SOPInstanceUID
+
+
+def test_tracts_are_coloured_from_the_palette_in_input_order(tmp_path):
+    # 31 tracts: one more than the 30 colours of the palette
+    names = ["tract{:02d}".format(n) for n in range(31)]
+    tcks = [write_tck(tmp_path / (name + ".tck"), "iFOD2")
+            for name in names]
+    convert_workup_tracts(tmp_path / "out", tcks)
+    colours = [list(pydicom.dcmread(tmp_path / "out" / name / "TR_00.dcm")
+                    .TrackSetSequence[0].RecommendedDisplayCIELabValue)
+               for name in names]
+
+    # Coloured as label values 1, 2, ... are: the palette's red, then
+    # green (DICOM scaled CIELab), never the black background colour
+    assert colours[0] == [39787, 48960, 41834]
+    assert colours[1] == [53754, 16129, 47467]
+    assert [0, 32896, 32896] not in colours
+    # The 30th tract takes the palette's last colour, as do later ones
+    assert colours[29] == [33569, 43789, 38212]
+    assert colours[30] == colours[29]
+    assert colours[28] != colours[29]

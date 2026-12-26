@@ -97,6 +97,12 @@ class ColourReferenceImage(Error):
     pass
 
 
+class UnknownTrackingMethod(Error):
+    """Raised when a tract file's tracking method is missing or has no
+    known dicom codes"""
+    pass
+
+
 class UnsupportedMultiComponentImage(Error):
     """Raised when an image has several components per voxel but
     is not a Colour image (3 x 8-bit unsigned)"""
@@ -1740,14 +1746,49 @@ def mk_code(value, scheme, meaning):
 
 # Tracking algorithm family (CID 7262) and diffusion model (CID 7261)
 # for each mrtrix tracking method
+DETERMINISTIC = ("113211", "DCM", "Deterministic")
 PROBABILISTIC = ("113212", "DCM", "Probabilistic")
+SINGLE_TENSOR = ("113231", "DCM", "Single Tensor")
 SPHERICAL_DECONVOLUTION = ("113238", "DCM", "Spherical Deconvolution")
 TRACKING_METHOD_CODES = {
+    'iFOD1': (PROBABILISTIC, SPHERICAL_DECONVOLUTION),
     'iFOD2': (PROBABILISTIC, SPHERICAL_DECONVOLUTION),
+    'SD_STREAM': (DETERMINISTIC, SPHERICAL_DECONVOLUTION),
+    'Tensor_Det': (DETERMINISTIC, SINGLE_TENSOR),
+    'Tensor_Prob': (PROBABILISTIC, SINGLE_TENSOR),
 }
 # Every Tract is coded as white matter (CID 7710); the real anatomy
 # is in the Track Set label
 WHITE_MATTER = ("389080008", "SCT", "White matter of brain and spinal cord")
+
+
+def read_tck_header(tckfile):
+    """
+    Read the header of an mrtrix .tck file, without its streamlines.
+    :param tckfile: (string) mrtrix streamline file
+    :return: dict of header fields, as from load_trackfile
+    """
+    with open(tckfile, 'rb') as FID:
+        FID.readline()  # "mrtrix tracks"
+        return fill_trackstruct(FID, init_trackstruct())
+
+
+def check_tracking_method(tckfile):
+    """
+    The tracking codes come from the tck header's method, so it must
+    be one with known codes: no codes are ever guessed.
+    :param tckfile: (string) mrtrix streamline file
+    """
+    method = read_tck_header(tckfile)['method']
+    if method not in TRACKING_METHOD_CODES:
+        if method is None:
+            problem = "has no tracking method in its header"
+        else:
+            problem = "has tracking method '{}'".format(method)
+        raise UnknownTrackingMethod(
+            "{}: {}. Its tracking algorithm and diffusion model can't be "
+            "coded. Known methods: {}.".format(
+                tckfile, problem, ", ".join(TRACKING_METHOD_CODES)))
 
 
 def mk_tracking_codes(trackset, tck):
@@ -1797,8 +1838,9 @@ def tck_to_tractography_results(tckfile, dicomfile, outputfile,
     :param Description: used to fill SeriesDescription
     :param StudyUID: ID for this study
     :param FrameUID: frame of reference shared with the images
-    :param colourIdx: position of this Tract among those given, which
-                      picks its display colour from the palette
+    :param colourIdx: position of this Tract among those given, from 0.
+                      The n'th Tract is coloured like label value n + 1,
+                      skipping the palette's black background colour
     :return: a pydicom Dataset
     """
     tractname = os.path.splitext(os.path.basename(tckfile))[0]
@@ -1835,7 +1877,7 @@ def tck_to_tractography_results(tckfile, dicomfile, outputfile,
     trackset = pydi.Dataset()
     trackset.TrackSetNumber = 1
     trackset.TrackSetLabel = tractname
-    trackset.RecommendedDisplayCIELabValue = lookup_cie(colourIdx)
+    trackset.RecommendedDisplayCIELabValue = lookup_cie(colourIdx + 1)
     trackset.TrackSetAnatomicalTypeCodeSequence = pydi.Sequence(
         [mk_code(*WHITE_MATTER)])
     mk_tracking_codes(trackset, tck)
@@ -2638,6 +2680,8 @@ def workup_to_dicom_study(origdcm, niftifiles,
     # Check inputs before writing anything
     check_study_images(niftifiles)
     check_study_labels(niftifiles, labelfiles)
+    for tckfile in tckfiles or []:
+        check_tracking_method(tckfile)
 
     if StudyUID is None:
         StudyUID = dcm_uuid()

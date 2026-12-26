@@ -481,3 +481,46 @@ def test_cli_help_explains_colour_images_and_reference_image():
     assert "colour" in help_text
     assert "reference image" in help_text
     assert "greyscale" in help_text
+
+
+def test_rgb24_colour_image_sliced_coronally_becomes_colour_series(
+        tmp_path):
+    # rgb24_coronal.nii.gz (see tests/Data/make_rgb24_fixture.py) is a
+    # 4 x 3 x 5 RGB24 nifti, spacing 1.5 x 2.0 x 1.5 mm, axis aligned in
+    # RAS with origin (10, 20, 30) mm. Voxel (i, j, k) has colour
+    # (10i + 1, 10j + 2, 10k + 3). The odd spacing is along j, so the
+    # slices are coronal: one per j, with rows along k and columns along i.
+    MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
+          ['T1brain.nii.gz', 'rgb24_coronal.nii.gz']]
+    karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
+                                      niftifiles=MR,
+                                      tckfiles=None,
+                                      labelfiles=None,
+                                      destdir=str(tmp_path))
+    colour = read_series(os.path.join(tmp_path, "rgb24_coronal"))
+
+    assert len(colour) == 3
+    for ds in colour:
+        assert ds.SamplesPerPixel == 3
+        assert ds.PhotometricInterpretation == "RGB"
+        assert ds.PlanarConfiguration == 0
+        assert ds.BitsAllocated == 8
+        assert ds.BitsStored == 8
+        assert "RescaleSlope" not in ds
+        assert (ds.Rows, ds.Columns) == (5, 4)
+        # LPS: i runs right to left (-x), k runs foot to head (+z)
+        np.testing.assert_allclose(ds.ImageOrientationPatient,
+                                   [-1, 0, 0, 0, 0, 1])
+        np.testing.assert_allclose(ds.PixelSpacing, [1.5, 1.5])
+        assert float(ds.SliceThickness) == 2.0
+
+    # Slice j starts at voxel (0, j, 0): RAS (10, 20 + 2j, 30) mm
+    for j, ds in enumerate(colour):
+        assert ds.InstanceNumber == j + 1
+        np.testing.assert_allclose(ds.ImagePositionPatient,
+                                   [-10, -20 - 2 * j, 30])
+
+    # pixel_array is indexed [row = k, column = i, rgb]
+    np.testing.assert_array_equal(colour[0].pixel_array[4, 0], [1, 2, 43])
+    np.testing.assert_array_equal(colour[1].pixel_array[3, 2], [21, 12, 33])
+    np.testing.assert_array_equal(colour[2].pixel_array[0, 3], [31, 22, 3])

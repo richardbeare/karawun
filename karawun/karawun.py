@@ -93,7 +93,7 @@ class RawToLabelImMismatch(Error):
 
 
 class ColourReferenceImage(Error):
-    """Raised when the Reference image (first nifti) is a Colour image"""
+    """Raised when the Reference image is a Colour image"""
     pass
 
 
@@ -1000,7 +1000,7 @@ def set_colour_pixel_encoding_tags(thisslice):
     rejects these series, the fallback is Secondary Capture Image
     Storage. Rescale tags are omitted because they have no meaning
     for colour pixels - if Brainlab misbehaves without them (see
-    set_pixel_encoding_tags), revisit this first.
+    set_greyscale_pixel_encoding_tags), revisit this first.
     :param thisslice: pydicom dataset for the slice, modified in place
     """
     thisslice.SamplesPerPixel = 3
@@ -1019,12 +1019,12 @@ def set_colour_pixel_encoding_tags(thisslice):
             delattr(thisslice, keyword)
 
 
-def set_pixel_encoding_tags(thisslice, origmin, origmax,
-                            RescaleInterceptDS, RescaleSlopeDS):
+def set_greyscale_pixel_encoding_tags(thisslice, origmin, origmax,
+                                      RescaleInterceptDS, RescaleSlopeDS):
     """
-    Set the tags describing how pixels are encoded in one slice:
-    bit depth, rescaling, windowing and pixel value range.
-    This is the single place where per-slice pixel encoding is set.
+    Set the tags describing how pixels are encoded in one slice of a
+    greyscale image: bit depth, rescaling, windowing and pixel value
+    range.
 
     Greyscale slices are UInt16 with a rescale slope and intercept
     that recover the original float values. The encoding is set
@@ -1205,8 +1205,9 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
         if colour:
             set_colour_pixel_encoding_tags(thisslice)
         else:
-            set_pixel_encoding_tags(thisslice, gmn, gmx,
-                                    RescaleInterceptDS, RescaleSlopeDS)
+            set_greyscale_pixel_encoding_tags(thisslice, gmn, gmx,
+                                              RescaleInterceptDS,
+                                              RescaleSlopeDS)
 
         thisslice.InstanceNumber = i + 1
         # Size stuff
@@ -1237,8 +1238,7 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
 
     return {'SOPlist': SOPlist, 'dcm': t1d,
             'dcmfiles': filenames, 'spacing': nif.GetSpacing(),
-            'size': imsize, 'matrix': oMatrix,
-            'pixel_info': native_info}
+            'size': imsize, 'matrix': oMatrix}
 
 
 ##################################################################

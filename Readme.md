@@ -155,6 +155,13 @@ a colour image, and label images may be drawn on a colour image. Other
 multi-component images, such as RGBA or floating point vector images
 (for example DEC maps), are rejected with an error rather than converted.
 
+Greyscale images are always written as unsigned 16-bit MONOCHROME2
+slices, with a rescale slope and intercept that recover the original
+values, whatever pixel encoding the dicom template uses. Earlier
+versions copied the samples per pixel, photometric interpretation, bits
+allocated and pixel representation from the template. The output only
+differs for an unusual template, such as a colour or signed slice.
+
 ## Typical workflow
 
 A typical workflow involves extracting dicom images from the scanner

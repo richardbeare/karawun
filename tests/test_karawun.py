@@ -33,8 +33,14 @@ from pathlib import Path, PurePosixPath
 
 # pytest tests/
 
-# to create the baseline sha object
-# pytest --runcreatebaseline -k 'not test_conv1 and not test_conv2' tests/
+# SHA-512 baselines (tests/Baseline/*.json) record the output of the
+# test conversions, made with patched UID generation and local time.
+# The test_create_baseline_sha* tests regenerate them: they are marked
+# createbaseline and skipped unless --runcreatebaseline is given.
+# To regenerate all the baselines:
+# pytest --runcreatebaseline -k test_create_baseline tests/
+# or one of them, e.g. the colour baseline:
+# pytest --runcreatebaseline -k test_create_baseline_shaC tests/
 
 # Patched timestamp and uuid functions
 # for testing
@@ -218,15 +224,40 @@ def test_create_baseline_shaB(dcm_uuid, localtime, tmp_path):
 
 
 # Colour images
+TEMPLATE_DCM = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'Data', "Dicom",
+    "1.3.12.2.1107.5.2.43.167031.2019040213095021814319052.dcm")
+TRACTOGRAPHY = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'Data', "Tractography")
+IMPORT_TRACTOGRAPHY_CLI = (
+    "import sys; from karawun.commandline import "
+    "import_tractography_cl; sys.exit(import_tractography_cl())")
+
+
+def run_import_tractography_cli(args):
+    """Run the importTractography command line in a subprocess"""
+    return subprocess.run(
+        [sys.executable, "-c", IMPORT_TRACTOGRAPHY_CLI] + args,
+        capture_output=True, text=True)
+
+
+def assert_no_output(outdir):
+    assert not outdir.exists() or list(outdir.iterdir()) == []
+
+
+@pytest.fixture
+def vector_image_file(tmp_path):
+    """A 3 component float image, such as a DEC map: not a Colour image"""
+    vector = sitk.Image([8, 8, 8], sitk.sitkVectorFloat32, 3)
+    vector_file = str(tmp_path / "dec_map.nii.gz")
+    sitk.WriteImage(vector, vector_file)
+    return vector_file
+
+
 def colour_converter(targetd):
-    test_data = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), 'Data')
-    t1dcm = os.path.join(test_data, "Dicom",
-                         ("1.3.12.2.1107.5.2.43."
-                          "167031.2019040213095021814319052.dcm"))
     MR = ['T1brain.nii.gz', 'T1brain_words.nii.gz']
-    MR = [os.path.join(test_data, "Tractography", nii) for nii in MR]
-    karawun.import_tractography_study(origdcm=t1dcm,
+    MR = [os.path.join(TRACTOGRAPHY, nii) for nii in MR]
+    karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
                                       niftifiles=MR,
                                       tckfiles=None,
                                       labelfiles=None,
@@ -316,13 +347,6 @@ def test_create_baseline_shaC(dcm_uuid, localtime, tmp_path):
     mkSha(tmp_path, "colour_sha512.json")
 
 
-TEMPLATE_DCM = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), 'Data', "Dicom",
-    "1.3.12.2.1107.5.2.43.167031.2019040213095021814319052.dcm")
-TRACTOGRAPHY = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), 'Data', "Tractography")
-
-
 def test_colour_reference_image_is_rejected_before_any_output(tmp_path):
     outdir = tmp_path / "out"
     MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
@@ -334,18 +358,13 @@ def test_colour_reference_image_is_rejected_before_any_output(tmp_path):
                                           labelfiles=None,
                                           destdir=str(outdir))
     assert "T1brain_words.nii.gz" in str(err.value)
-    assert not outdir.exists() or list(outdir.iterdir()) == []
+    assert_no_output(outdir)
 
 
 def test_unsupported_multi_component_image_is_rejected_before_any_output(
-        tmp_path):
-    # A 3 component float image, such as a DEC map, is not a Colour image
-    vector = sitk.Image([8, 8, 8], sitk.sitkVectorFloat32, 3)
-    vector_file = str(tmp_path / "dec_map.nii.gz")
-    sitk.WriteImage(vector, vector_file)
-
+        tmp_path, vector_image_file):
     outdir = tmp_path / "out"
-    MR = [os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), vector_file]
+    MR = [os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), vector_image_file]
     with pytest.raises(
             karawun.karawun.UnsupportedMultiComponentImage) as err:
         karawun.import_tractography_study(origdcm=TEMPLATE_DCM,
@@ -356,18 +375,14 @@ def test_unsupported_multi_component_image_is_rejected_before_any_output(
     message = str(err.value)
     assert "dec_map.nii.gz" in message
     assert "32-bit float" in message
-    assert not outdir.exists() or list(outdir.iterdir()) == []
+    assert_no_output(outdir)
 
 
 def test_cli_reports_colour_reference_image_without_traceback(tmp_path):
     MR = [os.path.join(TRACTOGRAPHY, nii) for nii in
           ['T1brain_words.nii.gz', 'T1brain.nii.gz']]
-    cli = ("import sys; from karawun.commandline import "
-           "import_tractography_cl; sys.exit(import_tractography_cl())")
-    result = subprocess.run(
-        [sys.executable, "-c", cli, "-d", TEMPLATE_DCM,
-         "-o", str(tmp_path / "out"), "-n"] + MR,
-        capture_output=True, text=True)
+    result = run_import_tractography_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(tmp_path / "out"), "-n"] + MR)
     assert result.returncode != 0
     assert "Reference image" in result.stdout
     assert "T1brain_words.nii.gz" in result.stdout
@@ -425,20 +440,19 @@ def test_colour_image_can_be_appended_to_a_study(tmp_path):
         assert ds.SeriesInstanceUID != existing[0].SeriesInstanceUID
 
 
-def test_unsupported_multi_component_image_is_not_appended(tmp_path):
+def test_unsupported_multi_component_image_is_not_appended(
+        tmp_path, vector_image_file):
     convert_reference_only(tmp_path / "study")
-    vector = sitk.Image([8, 8, 8], sitk.sitkVectorFloat32, 3)
-    vector_file = str(tmp_path / "dec_map.nii.gz")
-    sitk.WriteImage(vector, vector_file)
 
     appended = tmp_path / "appended"
     with pytest.raises(
             karawun.karawun.UnsupportedMultiComponentImage) as err:
         karawun.karawun.append_imaging_study(
             origdcmfolder=str(tmp_path / "study" / "T1brain"),
-            niftifiles=[vector_file], studystart=5, destdir=str(appended))
+            niftifiles=[vector_image_file], studystart=5,
+            destdir=str(appended))
     assert "dec_map.nii.gz" in str(err.value)
-    assert not appended.exists() or list(appended.iterdir()) == []
+    assert_no_output(appended)
 
 
 def test_greyscale_image_appended_from_colour_series_stays_greyscale(
@@ -461,10 +475,7 @@ def test_greyscale_image_appended_from_colour_series_stays_greyscale(
 
 
 def test_cli_help_explains_colour_images_and_reference_image():
-    cli = ("import sys; from karawun.commandline import "
-           "import_tractography_cl; sys.exit(import_tractography_cl())")
-    result = subprocess.run([sys.executable, "-c", cli, "--help"],
-                            capture_output=True, text=True)
+    result = run_import_tractography_cli(["--help"])
     assert result.returncode == 0
     help_text = " ".join(result.stdout.split()).lower()
     assert "colour" in help_text

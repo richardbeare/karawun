@@ -975,20 +975,6 @@ def test_enhanced_mr_image_conforms_to_the_standard(multiframe_images, name):
     assert dciodvfy_errors(multiframe_images / name / "MF.dcm") == []
 
 
-def test_label_images_with_multiframe_are_refused_before_any_output(
-        tmp_path):
-    # Until label images can refer to multiframe images (ticket 08)
-    outdir = tmp_path / "out"
-    with pytest.raises(NotImplementedError):
-        karawun.workup_to_dicom_study(
-            origdcm=TEMPLATE_DCM,
-            niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz')],
-            tckfiles=None,
-            labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
-            destdir=str(outdir), multiframe=True)
-    assert_no_output(outdir)
-
-
 def test_workup_to_dicom_cli_multiframe_flag_writes_multiframe_images(
         tmp_path):
     outdir = tmp_path / "out"
@@ -1143,3 +1129,59 @@ def test_greyscale_and_colour_multiframe_images_share_study_and_frame(
 def test_enhanced_mr_color_image_conforms_to_the_standard(
         multiframe_mixed, name):
     assert dciodvfy_errors(multiframe_mixed / name / "MF.dcm") == []
+
+
+def convert_label_with_multiframe(outdir, images):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, name + '.nii.gz')
+                    for name in images],
+        tckfiles=None,
+        labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
+        destdir=str(outdir), multiframe=True)
+    return outdir
+
+
+def assert_label_refers_to_multiframe(outdir, image, sop_class):
+    mf = pydicom.dcmread(outdir / image / "MF.dcm")
+    seg = pydicom.dcmread(outdir / "words" / "LB.dcm")
+
+    series = seg.ReferencedSeriesSequence
+    assert [s.SeriesInstanceUID for s in series] == [mf.SeriesInstanceUID]
+    assert ([(r.ReferencedSOPClassUID, r.ReferencedSOPInstanceUID)
+             for r in series[0].ReferencedInstanceSequence] ==
+            [(sop_class, mf.SOPInstanceUID)])
+
+    derivation = (seg.SharedFunctionalGroupsSequence[0]
+                  .DerivationImageSequence[0])
+    sources = derivation.SourceImageSequence
+    assert len(sources) == 1
+    assert sources[0].ReferencedSOPClassUID == sop_class
+    assert sources[0].ReferencedSOPInstanceUID == mf.SOPInstanceUID
+    assert (list(sources[0].ReferencedFrameNumber) ==
+            list(range(1, mf.NumberOfFrames + 1)))
+    assert seg.FrameOfReferenceUID == mf.FrameOfReferenceUID
+
+
+def test_label_image_refers_to_a_greyscale_multiframe_image(tmp_path):
+    # words.nii.gz matches the geometry of T1brain
+    outdir = convert_label_with_multiframe(tmp_path, ['T1brain'])
+    assert_label_refers_to_multiframe(outdir, 'T1brain',
+                                      ENHANCED_MR_IMAGE_STORAGE)
+
+
+def test_label_image_refers_to_a_colour_multiframe_image(tmp_path):
+    # words.nii.gz matches T1brain_words, not the Reference image FAbrain
+    outdir = convert_label_with_multiframe(tmp_path,
+                                           ['FAbrain', 'T1brain_words'])
+    assert_label_refers_to_multiframe(outdir, 'T1brain_words',
+                                      ENHANCED_MR_COLOR_IMAGE_STORAGE)
+
+
+@pytest.mark.skipif(shutil.which("dciodvfy") is None,
+                    reason="dciodvfy (dicom3tools) is not installed")
+@pytest.mark.parametrize("images", [['T1brain'], ['FAbrain', 'T1brain_words']])
+def test_segmentation_referring_to_multiframe_conforms_to_the_standard(
+        tmp_path, images):
+    outdir = convert_label_with_multiframe(tmp_path, images)
+    assert dciodvfy_errors(outdir / "words" / "LB.dcm") == []

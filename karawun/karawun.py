@@ -1433,7 +1433,9 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
     :return: dictionary of list of strings containing InstanceUIDs for
         constructing other dicoms, the dicom
         structure containing the common parts, and nifti details
-        for matching up with label images.
+        for matching up with label images. SOPClassUID is the SOP class
+        of the written instances, and NumberOfFrames is the frame count
+        of a multiframe image (None for a single-frame series).
 
      Notes :
      Scaling is an issue. Lots of dicom conversion tools don't
@@ -1484,14 +1486,19 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
         SOPlist = [write_multiframe_image(encoding, geometry, t1d, outfile,
                                           FrameUID=FrameUID)]
         filenames = [outfile]
+        sopclass = encoding.multiframe_sop_class
+        frames = geometry.slice_count
     else:
         SOPlist, filenames = write_single_frame_series(
             encoding, geometry, t1d, dcmprefix, outdir, FrameUID=FrameUID)
+        sopclass = storage_sopclass.MRImageStorage
+        frames = None
 
     image = encoding.image
     return {'SOPlist': SOPlist, 'dcm': t1d,
             'dcmfiles': filenames, 'spacing': image.GetSpacing(),
-            'size': image.GetSize(), 'matrix': image.GetDirection()}
+            'size': image.GetSize(), 'matrix': image.GetDirection(),
+            'SOPClassUID': sopclass, 'NumberOfFrames': frames}
 
 
 ##################################################################
@@ -1560,19 +1567,22 @@ def dicom_patient_stuff(newdcm, templatedcm):
     return newdcm
 
 
-def dicom_referenced_series_sequence(UIDlist, SeriesInstance):
+def dicom_referenced_series_sequence(UIDlist, SeriesInstance,
+                                     SOPClassUID="1.2.840.10008.5.1.4.1.1.4"):
     """
-    Create the referenced UID list. Assume they are all MRI.
+    Create the referenced UID list.
     This indicates which dicoms are related to one another.
     :param UIDlist:
     :param SeriesInstance:
+    :param SOPClassUID: SOP class of the referenced instances,
+                        MR Image Storage by default
     :return: a modified set of datasets
     """
     #
     # A pydicom sequence is a list of datasets
     def OneRef(uid):
         k = pydi.Dataset()
-        k.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.4"
+        k.ReferencedSOPClassUID = SOPClassUID
         k.ReferencedSOPInstanceUID = uid
         return k
 
@@ -2214,9 +2224,15 @@ def process_label_imA(im):
             'original': im, 'cropped': imcrop}
 
 
-def mk_shared_functional_group(nif, SOPList):
+def mk_shared_functional_group(nif, SOPList,
+                               SOPClassUID=storage_sopclass.MRImageStorage,
+                               NumberOfFrames=None):
     """Create the orientation information that
     goes in the SharedFunctionalGroups sequence
+    :param SOPClassUID: SOP class of the source image instances
+    :param NumberOfFrames: frame count of a multiframe source image,
+                           all of whose frames are referenced; None
+                           for single-frame source images
     """
     # set up image geometry details
     isoidx = check_isotropy(nif)
@@ -2240,8 +2256,10 @@ def mk_shared_functional_group(nif, SOPList):
 
     def mk_sis(SOPInst):
         si = pydi.Dataset()
-        si.ReferencedSOPClassUID = storage_sopclass.MRImageStorage
+        si.ReferencedSOPClassUID = SOPClassUID
         si.ReferencedSOPInstanceUID = SOPInst
+        if NumberOfFrames is not None:
+            si.ReferencedFrameNumber = list(range(1, NumberOfFrames + 1))
         ps = pydi.Sequence()
         purpose = pydi.Dataset()
         purpose.CodeValue = '121322'
@@ -2467,7 +2485,9 @@ def mk_label_segment_sequence(imname, labs):
 def sitk_labelnifti_to_dicom(niftifile, dicomfile,
                              outputfile, seriesNum=0,
                              Description=None, StudyUID=None, FrameUID=None,
-                             UIDlist=None, SeriesNum=None):
+                             UIDlist=None, SeriesNum=None,
+                             RefSOPClassUID=storage_sopclass.MRImageStorage,
+                             RefNumberOfFrames=None):
     """
     :param niftifile: (string) path to nifti image - this is expected
                          to be a label image. Each label will be rendered
@@ -2485,6 +2505,9 @@ def sitk_labelnifti_to_dicom(niftifile, dicomfile,
                   files in a series
     :param UIDlist: the set of dicom UIDs corresponding to the volume
                     used to create the segmentation
+    :param RefSOPClassUID: SOP class of the instances in UIDlist
+    :param RefNumberOfFrames: frame count, if UIDlist is one multiframe
+                    instance
     :return: tuple of list of strings containing InstanceUIDs for
         constructing other dicoms and the dicom
         structure containing the common parts.
@@ -2559,7 +2582,8 @@ def sitk_labelnifti_to_dicom(niftifile, dicomfile,
         labeldcm.ReferencedSeriesSequence = \
             dicom_referenced_series_sequence(
                 UIDlist,
-                dicomtemplate.SeriesInstanceUID)
+                dicomtemplate.SeriesInstanceUID,
+                SOPClassUID=RefSOPClassUID)
     else:
         raise MissingUIDList
 
@@ -2622,7 +2646,9 @@ def sitk_labelnifti_to_dicom(niftifile, dicomfile,
     # Brainlab and slicer version have an image orientation patient inside it
 
     labeldcm.SharedFunctionalGroupsSequence = \
-        mk_shared_functional_group(nif, UIDlist)
+        mk_shared_functional_group(nif, UIDlist,
+                                   SOPClassUID=RefSOPClassUID,
+                                   NumberOfFrames=RefNumberOfFrames)
 
     # Per-frame functional groups sequence - contains segment number,
     # frame number and position. This is where a lot of the action is.
@@ -2775,7 +2801,9 @@ def convert_study_labels(labelfiles, nidetails, destdir, StudyUID,
             Description=ln_cn[idx],
             StudyUID=StudyUID,
             UIDlist=nidetails[nif_index]['SOPlist'],
-            FrameUID=FrameUID)
+            FrameUID=FrameUID,
+            RefSOPClassUID=nidetails[nif_index]['SOPClassUID'],
+            RefNumberOfFrames=nidetails[nif_index]['NumberOfFrames'])
 
 
 def tract_series_number(idx, nidetails):
@@ -2872,9 +2900,6 @@ def workup_to_dicom_study(origdcm, niftifiles,
     # Check inputs before writing anything
     check_study_images(niftifiles)
     check_study_labels(niftifiles, labelfiles)
-    if multiframe and labelfiles:
-        raise NotImplementedError(
-            "label images can't yet be converted with multiframe images")
     for tckfile in tckfiles or []:
         check_tracking_method(tckfile)
 

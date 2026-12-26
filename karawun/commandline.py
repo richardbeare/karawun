@@ -47,11 +47,18 @@ IMPORT_TRACTOGRAPHY_DESCRIPTION = (
 
 WORKUP_TO_DICOM_DESCRIPTION = (
     "A tool for converting a workup (nifti images, mrtrix tract files "
-    "and nifti label images) to standard dicom objects. Each tract "
-    "is written as a Tractography Results object. All image and tck "
-    "files are assumed to be aligned and will be placed into "
-    "a dicom frame of reference anchored to the first nifti "
-    "image, the Reference image.")
+    "and nifti label images) to standard dicom objects, for viewers "
+    "such as 3D Slicer and for archiving. Each tract file is written "
+    "as a Tractography Results object, <tract name>/TR_00.dcm, coded "
+    "with the tracking method from its header. Each nifti image is "
+    "written as a single-frame series, <image name>/IM_*.dcm, or with "
+    "--multiframe as one Enhanced MR (or Enhanced MR Color) file, "
+    "<image name>/MF.dcm. Label images are written as Segmentations, "
+    "<label name>/LB.dcm. All image and tck files are assumed to be "
+    "aligned and will be placed into a dicom frame of reference "
+    "anchored to the first nifti image, the Reference image, which "
+    "must be greyscale; the other images may be colour images. For "
+    "Brainlab, use importTractography instead.")
 
 
 def mk_parser(description, multiframe=False):

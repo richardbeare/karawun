@@ -1185,3 +1185,70 @@ def test_segmentation_referring_to_multiframe_conforms_to_the_standard(
         tmp_path, images):
     outdir = convert_label_with_multiframe(tmp_path, images)
     assert dciodvfy_errors(outdir / "words" / "LB.dcm") == []
+
+
+# workupToDicom SHA-512 baselines
+def workup_converter(targetd, multiframe):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, nii) for nii in
+                    ['T1brain.nii.gz', 'FAbrain.nii.gz',
+                     'T1brain_words.nii.gz']],
+        tckfiles=[os.path.join(TRACTOGRAPHY, tck) for tck in
+                  ['Left_PT_final.tck', 'Right_PT_final.tck']],
+        labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
+        destdir=targetd, multiframe=multiframe)
+
+
+def assert_matches_baseline(targetd, baseline):
+    baselineshaf = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'Baseline', baseline)
+    assert os.path.exists(baselineshaf), \
+        ("Missing json file - run pytest --runcreatebaseline "
+         "-k test_create_baseline tests/")
+    with open(baselineshaf) as f:
+        assert json.loads(f.read()) == get_all_sha512(targetd)
+
+
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_conv_workup(dcm_uuid, localtime, tmp_path):
+    workup_converter(tmp_path, multiframe=False)
+    assert_matches_baseline(tmp_path, "workup_sha512.json")
+
+
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_conv_workup_multiframe(dcm_uuid, localtime, tmp_path):
+    workup_converter(tmp_path, multiframe=True)
+    assert_matches_baseline(tmp_path, "workup_multiframe_sha512.json")
+
+
+@pytest.mark.createbaseline
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_create_baseline_shaD(dcm_uuid, localtime, tmp_path):
+    workup_converter(tmp_path, multiframe=False)
+    mkSha(tmp_path, "workup_sha512.json")
+
+
+@pytest.mark.createbaseline
+@mock.patch('time.localtime', side_effect=patchLocalTime)
+@mock.patch('karawun.karawun.dcm_uuid', side_effect=UUIDClass().patchdcm_uuid)
+def test_create_baseline_shaE(dcm_uuid, localtime, tmp_path):
+    workup_converter(tmp_path, multiframe=True)
+    mkSha(tmp_path, "workup_multiframe_sha512.json")
+
+
+def test_workup_to_dicom_help_explains_the_standard_dicom_output():
+    result = run_workup_to_dicom_cli(["--help"])
+    assert result.returncode == 0
+    help_text = " ".join(result.stdout.split()).lower()
+    for phrase in ["standard dicom", "tractography results",
+                   "--multiframe", "enhanced mr", "enhanced mr color",
+                   "reference image", "greyscale", "colour",
+                   # where the output goes
+                   "single-frame series", "mf.dcm", "tr_00.dcm",
+                   # Brainlab users still need importTractography
+                   "importtractography", "brainlab"]:
+        assert phrase in help_text, phrase

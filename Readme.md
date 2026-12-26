@@ -36,6 +36,10 @@ mask drawn over a contrast enhanced scan, then the raw scan must also
 be converted. Note that images with many labels can be take a while
 to be interpreted by Brainlab.
 
+_Karawun_ can also write the same results as standard DICOM objects, with
+the `workupToDicom` command, for viewers and archives other than Brainlab
+(see [Standard DICOM output: workupToDicom](#standard-dicom-output-workuptodicom)).
+
 _Karawun_ is a grass used as a source of fibre by Aboriginal
 tribes in south-eastern Australia.
 
@@ -162,6 +166,52 @@ versions copied the samples per pixel, photometric interpretation, bits
 allocated and pixel representation from the template. The output only
 differs for an unusual template, such as a colour or signed slice.
 
+## Standard DICOM output: workupToDicom
+
+`importTractography` writes tracts in the form Brainlab reads: a
+Brainlab-specific surface segmentation object. Other DICOM tools, such as
+3D Slicer (SlicerDMRI), MITK, DCMTK and PACS viewers, can't show that as
+tractography. `workupToDicom` takes the same inputs and options, and the
+same Reference image and colour image rules, but writes standard DICOM
+objects instead:
+
+```bash
+workupToDicom --dicom-template path/to/a/dicom --nifti T1.nii.gz fa.nii.gz --tract-files left_cst.tck right_cst.tck --label-files lesion.nii.gz -o path/to/output/folder
+```
+
+Use `importTractography` when the output is for Brainlab. Use
+`workupToDicom` to share or archive a workup in standard DICOM, or to open it
+outside Brainlab. Whether Brainlab can import the standard tract objects
+hasn't been checked yet.
+
+The output folder holds one subfolder per input file:
+
+| Input | Output | DICOM object |
+|---|---|---|
+| nifti image | `<image name>/IM_0000.dcm`, ... | one single-frame MR image per slice, as `importTractography` writes them |
+| nifti image, with `--multiframe` | `<image name>/MF.dcm` | one Enhanced MR file (greyscale) or Enhanced MR Color file (colour, with an embedded sRGB profile) |
+| tck file | `<tract name>/TR_00.dcm` | one Tractography Results object with one Track Set |
+| label image | `<label name>/LB.dcm` | a Segmentation, as `importTractography` writes it, referring to the matched image (its multiframe file, with frame numbers, under `--multiframe`) |
+
+Each tract keeps every streamline, in order, with its points in patient
+millimetres. It is labelled with the tract file name and coloured from the
+same palette as label values 1, 2, 3, ..., in the order the tracts are
+given. Its tracking algorithm family and diffusion model are coded from the
+`method` in the tck header: iFOD1 and iFOD2 (probabilistic, spherical
+deconvolution), SD_STREAM (deterministic, spherical deconvolution),
+Tensor_Det (deterministic, single tensor) and Tensor_Prob (probabilistic,
+single tensor). A tract file with a missing or other method is rejected
+with an error, before anything is written, rather than given guessed codes.
+
+With `--multiframe`, every nifti image is written as one multiframe file
+instead of a single-frame series. The frames have the same positions,
+orientation, spacing and pixel values as the single-frame slices would.
+Multiframe images are marked DERIVED and described as Brain, both sides.
+
+Greyscale images are always written as unsigned 16-bit MONOCHROME2, with a
+rescale slope and intercept, whatever pixel encoding the dicom template uses
+(see above). This holds for both single-frame and multiframe output.
+
 ## Typical workflow
 
 A typical workflow involves extracting dicom images from the scanner
@@ -244,8 +294,13 @@ python -m pytest -s tests/ --markers
 ```
 
 ### Run baseline creation
+The baseline creation tests are skipped unless `--runcreatebaseline` is given:
 ```
-python -m pytest -s tests/ -m createbaseline
+python -m pytest -s tests/ --runcreatebaseline -k test_create_baseline
+```
+or, for one baseline (here the `workupToDicom --multiframe` one):
+```
+python -m pytest -s tests/ --runcreatebaseline -k test_create_baseline_shaE
 ```
 
 ## PyPI publication

@@ -1722,6 +1722,131 @@ def tck_to_dicom(tckfile, dicomfile, outputfile, seriesNum=0,
     return fibredcm
 
 
+def mk_filemeta_tractography_results():
+    file_meta = mk_filemeta_streamlines()
+    # Tractography Results Storage
+    file_meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.66.6'
+    return file_meta
+
+
+def mk_code(value, scheme, meaning):
+    """A code sequence item"""
+    item = pydi.Dataset()
+    item.CodeValue = value
+    item.CodingSchemeDesignator = scheme
+    item.CodeMeaning = meaning
+    return item
+
+
+# Tracking algorithm family (CID 7262) and diffusion model (CID 7261)
+# for each mrtrix tracking method
+PROBABILISTIC = ("113212", "DCM", "Probabilistic")
+SPHERICAL_DECONVOLUTION = ("113238", "DCM", "Spherical Deconvolution")
+TRACKING_METHOD_CODES = {
+    'iFOD2': (PROBABILISTIC, SPHERICAL_DECONVOLUTION),
+}
+# Every Tract is coded as white matter (CID 7710); the real anatomy
+# is in the Track Set label
+WHITE_MATTER = ("389080008", "SCT", "White matter of brain and spinal cord")
+
+
+def mk_tracking_codes(trackset, tck):
+    """
+    Code how a Tract was made, from the mrtrix header.
+    :param trackset: pydicom Track Set dataset, modified in place
+    :param tck: the track object loaded from the mrtrix file
+    """
+    family, model = TRACKING_METHOD_CODES[tck['method']]
+    algorithm = pydi.Dataset()
+    algorithm.AlgorithmFamilyCodeSequence = pydi.Sequence(
+        [mk_code(*family)])
+    algorithm.AlgorithmName = tck['method']
+    algorithm.AlgorithmVersion = tck['mrtrix_version']
+    trackset.TrackingAlgorithmIdentificationSequence = pydi.Sequence(
+        [algorithm])
+    trackset.DiffusionModelCodeSequence = pydi.Sequence([mk_code(*model)])
+
+
+def mk_track(streamline):
+    """
+    One Streamline as a Track: its points in patient mm (LPS).
+    :param streamline: 3 x N array of mrtrix points (RAS, mm)
+    :return: pydicom dataset for a Track Sequence item
+    """
+    # coordinate transform between mrtrix/nifti and dicom
+    ras_to_lps = np.array([-1.0, -1.0, 1.0])
+    points = (np.asarray(streamline).T * ras_to_lps).astype('<f4')
+    track = pydi.Dataset()
+    track.PointCoordinatesData = points.tobytes()
+    return track
+
+
+def tck_to_tractography_results(tckfile, dicomfile, outputfile,
+                                seriesNum=0, Description=None,
+                                StudyUID=None, FrameUID=None,
+                                colourIdx=0):
+    """
+    Write a Tract from a mrtrix tckfile as a standard dicom
+    Tractography Results object with one Track Set.
+    :param tckfile: (string) mrtrix streamline file
+    :param dicomfile: dicom from the newly created MR volume, which
+                      provides the patient information and study ID
+    :param outputfile: target filename
+    :param seriesNum: series number - used to distinguish data within
+    one set
+    :param Description: used to fill SeriesDescription
+    :param StudyUID: ID for this study
+    :param FrameUID: frame of reference shared with the images
+    :param colourIdx: position of this Tract among those given, which
+                      picks its display colour from the palette
+    :return: a pydicom Dataset
+    """
+    tractname = os.path.splitext(os.path.basename(tckfile))[0]
+    dicomtemplate = pydi.dcmread(dicomfile, force=True)
+    trdcm = pydi.Dataset()
+    trdcm = dicom_patient_stuff(trdcm, dicomtemplate)
+    trdcm = dicom_date_stamps(trdcm, tckfile)
+    trdcm.file_meta = mk_filemeta_tractography_results()
+    trdcm.SOPInstanceUID = trdcm.file_meta.MediaStorageSOPInstanceUID
+    trdcm.SOPClassUID = trdcm.file_meta.MediaStorageSOPClassUID
+    trdcm.SpecificCharacterSet = 'ISO_IR 100'
+    trdcm.AccessionNumber = ''
+    trdcm.Modality = 'MR'
+    trdcm.Laterality = ''
+    trdcm.PositionReferenceIndicator = ''
+    trdcm.Manufacturer = Manufacturer
+    trdcm.ManufacturerModelName = ManufacturerModelName
+    trdcm.DeviceSerialNumber = DeviceSerialNumber
+    trdcm.SoftwareVersions = SoftwareVersions
+    trdcm.InstanceNumber = 1
+    trdcm.ContentLabel = 'TRACTOGRAPHY'
+    trdcm.ContentDescription = tractname
+    trdcm.ContentCreatorName = ContentCreatorName
+    trdcm.SeriesInstanceUID = dcm_uuid()
+    trdcm.SeriesNumber = 777 + seriesNum
+    if StudyUID is not None:
+        trdcm.StudyInstanceUID = StudyUID
+    if FrameUID is not None:
+        trdcm.FrameOfReferenceUID = FrameUID
+    if Description is not None:
+        trdcm.SeriesDescription = Description
+
+    tck = load_trackfile(tckfile)
+    trackset = pydi.Dataset()
+    trackset.TrackSetNumber = 1
+    trackset.TrackSetLabel = tractname
+    trackset.RecommendedDisplayCIELabValue = lookup_cie(colourIdx)
+    trackset.TrackSetAnatomicalTypeCodeSequence = pydi.Sequence(
+        [mk_code(*WHITE_MATTER)])
+    mk_tracking_codes(trackset, tck)
+    trackset.TrackSequence = pydi.Sequence(
+        [mk_track(streamline) for streamline in tck['tracks']])
+    trdcm.TrackSetSequence = pydi.Sequence([trackset])
+
+    pydi.filewriter.dcmwrite(outputfile, trdcm, enforce_file_format=True)
+    return trdcm
+
+
 def lookup_cie(labnum):
     if labnum > (len(nice_colours_cie) - 1):
         labnum = len(nice_colours_cie) - 1
@@ -2316,6 +2441,115 @@ def check_reference_image(niftifile):
             "image first.")
 
 
+def output_names(files, destdir):
+    """
+    :param files: input file names, possibly .nii.gz
+    :param destdir: a target directory
+    :return: (names without extensions, one output folder per file)
+    """
+    names = [os.path.basename(x) for x in files]
+    names = [os.path.splitext(x)[0] for x in names]
+    # again in case nifti files are compressed
+    names = [os.path.splitext(x)[0] for x in names]
+    return names, [os.path.join(destdir, x) for x in names]
+
+
+def tract_names(tckfiles, destdir):
+    """
+    :param tckfiles: tract file names
+    :param destdir: a target directory
+    :return: (names without extension, one output folder per Tract)
+    """
+    t_bn = [os.path.basename(x) for x in tckfiles]
+    t_cn = [os.path.splitext(x)[0] for x in t_bn]
+    return t_cn, [os.path.join(destdir, x) for x in t_cn]
+
+
+def check_study_images(niftifiles):
+    """
+    Check the images of a study before anything is written.
+    :param niftifiles: a list of nifti filenames, Reference image first
+    """
+    for niftifile in niftifiles:
+        check_supported_image(niftifile)
+    check_reference_image(niftifiles[0])
+
+
+def check_study_labels(niftifiles, labelfiles):
+    """
+    Check, from the file headers, that each label image matches the
+    geometry of one of the images, before anything is written.
+    :param niftifiles: a list of nifti filenames
+    :param labelfiles: a list of nifti label image filenames, or None
+    """
+    if labelfiles is None:
+        return
+    headers = []
+    for niftifile in niftifiles:
+        reader = sitk.ImageFileReader()
+        reader.SetFileName(niftifile)
+        reader.ReadImageInformation()
+        headers.append({'spacing': reader.GetSpacing(),
+                        'size': reader.GetSize(),
+                        'matrix': reader.GetDirection()})
+    for labelfile in labelfiles:
+        if find_match_im(labelfile, headers) is None:
+            raise RawToLabelImMismatch(
+                labelfile + ": the label image doesn't match the "
+                "geometry of any of the images")
+
+
+def convert_study_images(origdcm, niftifiles, destdir, StudyUID, FrameUID):
+    """
+    Convert each nifti image to a single-frame dicom series.
+    :return: (output folders, details of each converted image)
+    """
+    n_cn, n_dir = output_names(niftifiles, destdir)
+    nidetails = [
+        sitk_nifti_to_dicom(niftifile=niftifiles[idx], dicomfile=origdcm,
+                            dcmprefix="IM",
+                            outdir=n_dir[idx], Description=n_cn[idx],
+                            StudyUID=StudyUID, FrameUID=FrameUID,
+                            SeriesNum=idx + 1) for idx in
+        range(len(niftifiles))]
+    return n_dir, nidetails
+
+
+def convert_study_labels(labelfiles, nidetails, destdir, StudyUID,
+                         FrameUID):
+    """
+    Convert each label image to a Segmentation that refers to the
+    converted image it matches.
+    """
+    ln_cn, ln_dir = output_names(labelfiles, destdir)
+
+    [os.makedirs(x, exist_ok=True) for x in ln_dir]
+    ln_dir = [os.path.join(x, "LB.dcm") for x in ln_dir]
+
+    # figure out which image that we've already converted
+    # matches the label image
+    # We end up loading the niftifile again.
+    for idx in range(len(labelfiles)):
+        nif_index = find_match_im(labelfiles[idx], nidetails)
+
+        if nif_index is None:
+            raise RawToLabelImMismatch
+
+        sitk_labelnifti_to_dicom(
+            labelfiles[idx],
+            dicomfile=nidetails[nif_index]['dcmfiles'][0],
+            outputfile=ln_dir[idx],
+            Description=ln_cn[idx],
+            StudyUID=StudyUID,
+            UIDlist=nidetails[nif_index]['SOPlist'],
+            FrameUID=FrameUID)
+
+
+def tract_series_number(idx, nidetails):
+    """Series number offset of the idx'th Tract, after the images"""
+    return idx + len(nidetails) + 10
+
+
 def import_tractography_study(origdcm, niftifiles,
                               tckfiles, labelfiles=None,
                               destdir="./",
@@ -2339,9 +2573,7 @@ def import_tractography_study(origdcm, niftifiles,
     """
 
     # Check inputs before writing anything
-    for niftifile in niftifiles:
-        check_supported_image(niftifile)
-    check_reference_image(niftifiles[0])
+    check_study_images(niftifiles)
 
     # Generate a studyID
     if StudyUID is None:
@@ -2349,30 +2581,14 @@ def import_tractography_study(origdcm, niftifiles,
     # Generate a FrameUID
     if FrameUID is None:
         FrameUID = dcm_uuid()
-    # Generate output names for nifti
-    n_bn = [os.path.basename(x) for x in niftifiles]
-    n_cn = [os.path.splitext(x)[0] for x in n_bn]
-    # again in case nifti files are compressed
-    n_cn = [os.path.splitext(x)[0] for x in n_cn]
 
-    # directory names
-    n_dir = [os.path.join(destdir, x) for x in n_cn]
-    # paste series number?
-
-    nidetails = [
-        sitk_nifti_to_dicom(niftifile=niftifiles[idx], dicomfile=origdcm,
-                            dcmprefix="IM",
-                            outdir=n_dir[idx], Description=n_cn[idx],
-                            StudyUID=StudyUID, FrameUID=FrameUID,
-                            SeriesNum=idx + 1) for idx in
-        range(len(niftifiles))]
+    n_dir, nidetails = convert_study_images(origdcm, niftifiles, destdir,
+                                            StudyUID, FrameUID)
 
     # and for tck files
     t_dir = None
     if tckfiles is not None:
-        t_bn = [os.path.basename(x) for x in tckfiles]
-        t_cn = [os.path.splitext(x)[0] for x in t_bn]
-        t_dir = [os.path.join(destdir, x) for x in t_cn]
+        t_cn, t_dir = tract_names(tckfiles, destdir)
 
         [os.makedirs(x, exist_ok=True) for x in t_dir]
 
@@ -2381,7 +2597,7 @@ def import_tractography_study(origdcm, niftifiles,
         [tck_to_dicom(tckfile=tckfiles[idx],
                       dicomfile=nidetails[0]['dcmfiles'][0],
                       outputfile=t_dir[idx],
-                      seriesNum=idx + len(nidetails) + 10,
+                      seriesNum=tract_series_number(idx, nidetails),
                       Description=t_cn[idx],
                       StudyUID=StudyUID,
                       UIDlist=nidetails[0]['SOPlist'],
@@ -2389,33 +2605,68 @@ def import_tractography_study(origdcm, niftifiles,
             range(len(tckfiles))]
 
     if labelfiles is not None:
-        # now for label images
-        ln_bn = [os.path.basename(x) for x in labelfiles]
-        ln_cn = [os.path.splitext(x)[0] for x in ln_bn]
-        ln_cn = [os.path.splitext(x)[0] for x in ln_cn]
+        convert_study_labels(labelfiles, nidetails, destdir, StudyUID,
+                             FrameUID)
 
-        ln_dir = [os.path.join(destdir, x) for x in ln_cn]
+    return [n_dir, t_dir]
 
-        [os.makedirs(x, exist_ok=True) for x in ln_dir]
-        ln_dir = [os.path.join(x, "LB.dcm") for x in ln_dir]
 
-        # figure out which image that we've already converted
-        # matches the label image
-        # We end up loading the niftifile again.
-        for idx in range(len(labelfiles)):
-            nif_index = find_match_im(labelfiles[idx], nidetails)
+def workup_to_dicom_study(origdcm, niftifiles,
+                          tckfiles, labelfiles=None,
+                          destdir="./",
+                          StudyUID=None, FrameUID=None,
+                          multiframe=False):
+    """
+    Convert a Workup to standard dicom objects. Images and label
+    images are written as by import_tractography_study, and each
+    Tract is written as a standard Tractography Results object.
+    The first nifti file is the Reference image, which anchors the
+    common frame of reference.
+    :param origdcm: a dicom used as a template, providing patient
+    details etc
+    :param niftifiles: a list of nifti filenames
+    :param tckfiles: a list of track filenames
+    :param labelfiles: a list of nifti label image filenames
+    :param destdir: a target directory
+    :param StudyUID: a study id. New one will be created if none.
+    :param FrameUID: a frame of reference id. New one created
+    if none.
+    :param multiframe: write each image as one multiframe file
+    (not yet supported, ignored)
+    :return: [image output folders, tract output files]
+    """
+    # Check inputs before writing anything
+    check_study_images(niftifiles)
+    check_study_labels(niftifiles, labelfiles)
 
-            if nif_index is None:
-                raise RawToLabelImMismatch
+    if StudyUID is None:
+        StudyUID = dcm_uuid()
+    if FrameUID is None:
+        FrameUID = dcm_uuid()
 
-            sitk_labelnifti_to_dicom(
-                labelfiles[idx],
-                dicomfile=nidetails[nif_index]['dcmfiles'][0],
-                outputfile=ln_dir[idx],
-                Description=ln_cn[idx],
+    n_dir, nidetails = convert_study_images(origdcm, niftifiles, destdir,
+                                            StudyUID, FrameUID)
+
+    t_dir = None
+    if tckfiles is not None:
+        t_cn, t_dir = tract_names(tckfiles, destdir)
+        [os.makedirs(x, exist_ok=True) for x in t_dir]
+        t_dir = [os.path.join(x, "TR_00.dcm") for x in t_dir]
+
+        for idx in range(len(tckfiles)):
+            tck_to_tractography_results(
+                tckfile=tckfiles[idx],
+                dicomfile=nidetails[0]['dcmfiles'][0],
+                outputfile=t_dir[idx],
+                seriesNum=tract_series_number(idx, nidetails),
+                Description=t_cn[idx],
                 StudyUID=StudyUID,
-                UIDlist=nidetails[nif_index]['SOPlist'],
-                FrameUID=FrameUID)
+                FrameUID=FrameUID,
+                colourIdx=idx)
+
+    if labelfiles is not None:
+        convert_study_labels(labelfiles, nidetails, destdir, StudyUID,
+                             FrameUID)
 
     return [n_dir, t_dir]
 

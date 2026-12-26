@@ -36,49 +36,72 @@ def is_readable_file(parser, arg):
     return arg
 
 
-parser = argparse.ArgumentParser(
-    description=(
-        "A tool for creating Brainlab compatible dicom data from "
-        "mrtrix tract files and nifti images. All image and tck "
-        "files are assumed to be aligned and will be placed into "
-        "a dicom frame of reference anchored to the first nifti "
-        "image, the Reference image. The alignment must be "
-        "accepted in brainlab before objects can be viewed on "
-        "all images.")
-)
-parser.add_argument("-d", "--dicom-template",
-                    type=lambda x: is_readable_file(parser, x),
-                    required=True,
-                    help="Dicom file to supply tags, ideally from one "
-                         "of the dicoms converted to nifti")
+IMPORT_TRACTOGRAPHY_DESCRIPTION = (
+    "A tool for creating Brainlab compatible dicom data from "
+    "mrtrix tract files and nifti images. All image and tck "
+    "files are assumed to be aligned and will be placed into "
+    "a dicom frame of reference anchored to the first nifti "
+    "image, the Reference image. The alignment must be "
+    "accepted in brainlab before objects can be viewed on "
+    "all images.")
 
-parser.add_argument("-o", "--output-dir", type=str, required=True,
-                    help="Output directory for generated dicom")
+WORKUP_TO_DICOM_DESCRIPTION = (
+    "A tool for converting a workup (nifti images, mrtrix tract files "
+    "and nifti label images) to standard dicom objects. Each tract "
+    "is written as a Tractography Results object. All image and tck "
+    "files are assumed to be aligned and will be placed into "
+    "a dicom frame of reference anchored to the first nifti "
+    "image, the Reference image.")
 
-parser.add_argument("-n", "--nifti", nargs="+",
-                    type=lambda x: is_readable_file(parser, x),
-                    required=True,
-                    help="One or more input nifti files. The first is "
-                         "the Reference image and must be greyscale. "
-                         "The others may be greyscale or colour images "
-                         "(3 components of 8-bit unsigned integers, "
-                         "e.g. RGB24 or ITK vector nifti). Other "
-                         "multi-component images are rejected.")
 
-parser.add_argument("-t", "--tract-files", nargs="+",
-                    type=lambda x: is_readable_file(parser, x),
-                    required=False,
-                    help="One or more mrtrix streamline files")
+def mk_parser(description, multiframe=False):
+    """
+    :param description: the tool description shown by --help
+    :param multiframe: whether to offer the --multiframe option
+    :return: the argument parser shared by the conversion tools
+    """
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("-d", "--dicom-template",
+                        type=lambda x: is_readable_file(parser, x),
+                        required=True,
+                        help="Dicom file to supply tags, ideally from one "
+                             "of the dicoms converted to nifti")
 
-parser.add_argument("-l", "--label-files", nargs="+",
-                    type=lambda x: is_readable_file(parser, x),
-                    required=False,
-                    help="One or more nifti label image files")
+    parser.add_argument("-o", "--output-dir", type=str, required=True,
+                        help="Output directory for generated dicom")
 
-parser.add_argument("-v", "--verbose",
-                    action='store_true',
-                    required=False,
-                    help="verbose errors, python traceback")
+    parser.add_argument("-n", "--nifti", nargs="+",
+                        type=lambda x: is_readable_file(parser, x),
+                        required=True,
+                        help="One or more input nifti files. The first is "
+                             "the Reference image and must be greyscale. "
+                             "The others may be greyscale or colour images "
+                             "(3 components of 8-bit unsigned integers, "
+                             "e.g. RGB24 or ITK vector nifti). Other "
+                             "multi-component images are rejected.")
+
+    parser.add_argument("-t", "--tract-files", nargs="+",
+                        type=lambda x: is_readable_file(parser, x),
+                        required=False,
+                        help="One or more mrtrix streamline files")
+
+    parser.add_argument("-l", "--label-files", nargs="+",
+                        type=lambda x: is_readable_file(parser, x),
+                        required=False,
+                        help="One or more nifti label image files")
+
+    parser.add_argument("-v", "--verbose",
+                        action='store_true',
+                        required=False,
+                        help="verbose errors, python traceback")
+
+    if multiframe:
+        parser.add_argument("--multiframe",
+                            action='store_true',
+                            required=False,
+                            help="write each nifti image as one "
+                                 "multiframe file (not yet supported)")
+    return parser
 
 
 def run_cli(args):
@@ -97,8 +120,31 @@ def run_cli(args):
 
 
 def import_tractography_cl():
+    parser = mk_parser(IMPORT_TRACTOGRAPHY_DESCRIPTION)
     args = parser.parse_args()
     if not args.verbose:
         sys.excepthook = exception_handler
 
     run_cli(args)
+
+
+def run_workup_cli(args):
+    try:
+        karawun.workup_to_dicom_study(origdcm=args.dicom_template,
+                                      niftifiles=args.nifti,
+                                      tckfiles=args.tract_files,
+                                      labelfiles=args.label_files,
+                                      destdir=args.output_dir,
+                                      multiframe=args.multiframe)
+    except karawun.MissingUIDList:
+        print("A UID list is required iternally somewhere -"
+              " this error shouldn't happen")
+
+
+def workup_to_dicom_cl():
+    parser = mk_parser(WORKUP_TO_DICOM_DESCRIPTION, multiframe=True)
+    args = parser.parse_args()
+    if not args.verbose:
+        sys.excepthook = exception_handler
+
+    run_workup_cli(args)

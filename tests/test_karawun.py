@@ -22,6 +22,7 @@ import time
 import os
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import numpy as np
@@ -524,3 +525,199 @@ def test_rgb24_colour_image_sliced_coronally_becomes_colour_series(
     np.testing.assert_array_equal(colour[0].pixel_array[4, 0], [1, 2, 43])
     np.testing.assert_array_equal(colour[1].pixel_array[3, 2], [21, 12, 33])
     np.testing.assert_array_equal(colour[2].pixel_array[0, 3], [31, 22, 3])
+
+
+# workupToDicom: standard DICOM objects
+TRACTOGRAPHY_RESULTS_STORAGE = "1.2.840.10008.5.1.4.1.1.66.6"
+
+
+@pytest.fixture(scope="module")
+def workup_output(tmp_path_factory):
+    """T1brain and Left_PT_final.tck converted by workup_to_dicom_study"""
+    outdir = tmp_path_factory.mktemp("workup")
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz')],
+        tckfiles=[os.path.join(TRACTOGRAPHY, 'Left_PT_final.tck')],
+        labelfiles=None,
+        destdir=str(outdir))
+    return outdir
+
+
+def test_tract_becomes_tractography_results_overlaying_the_images(
+        workup_output):
+    tract = pydicom.dcmread(
+        os.path.join(workup_output, "Left_PT_final", "TR_00.dcm"))
+    image = read_series(os.path.join(workup_output, "T1brain"))[0]
+
+    assert tract.SOPClassUID == TRACTOGRAPHY_RESULTS_STORAGE
+    assert (tract.file_meta.MediaStorageSOPClassUID ==
+            TRACTOGRAPHY_RESULTS_STORAGE)
+    assert tract.Modality == "MR"
+    assert len(tract.TrackSetSequence) == 1
+    assert tract.FrameOfReferenceUID == image.FrameOfReferenceUID
+    assert tract.StudyInstanceUID == image.StudyInstanceUID
+    assert tract.PatientID == image.PatientID
+    assert tract.PatientName == image.PatientName
+    assert tract.SeriesInstanceUID != image.SeriesInstanceUID
+
+
+def test_streamlines_are_stored_in_order_as_lps_points(workup_output):
+    tract = pydicom.dcmread(
+        os.path.join(workup_output, "Left_PT_final", "TR_00.dcm"))
+    tracks = tract.TrackSetSequence[0].TrackSequence
+    streamlines = karawun.load_trackfile(
+        os.path.join(TRACTOGRAPHY, 'Left_PT_final.tck'))['tracks']
+
+    def points(track):
+        return np.frombuffer(track.PointCoordinatesData,
+                             dtype='<f4').reshape(-1, 3)
+
+    # The first point of the file, read from its bytes, is
+    # RAS (-5.9215746, 14.399589, -58.147938): LPS negates x and y
+    np.testing.assert_array_equal(
+        points(tracks[0])[0],
+        np.array([5.9215746, -14.399589, -58.147938], dtype='<f4'))
+
+    assert len(tracks) == len(streamlines) == 4989
+    lps = np.array([-1, -1, 1])
+    for track, streamline in zip(tracks, streamlines):
+        np.testing.assert_array_equal(
+            points(track),
+            (streamline.T * lps).astype('<f4'))
+
+
+def code(item):
+    return (item.CodeValue, item.CodingSchemeDesignator, item.CodeMeaning)
+
+
+def test_ifod2_tract_is_coded_probabilistic_spherical_deconvolution(
+        workup_output):
+    tract = pydicom.dcmread(
+        os.path.join(workup_output, "Left_PT_final", "TR_00.dcm"))
+    trackset = tract.TrackSetSequence[0]
+
+    # Left_PT_final.tck header: method iFOD2,
+    # mrtrix_version 3.0_RC3-166-gcac05b6f
+    algorithm = trackset.TrackingAlgorithmIdentificationSequence
+    assert len(algorithm) == 1
+    assert ([code(c) for c in algorithm[0].AlgorithmFamilyCodeSequence] ==
+            [("113212", "DCM", "Probabilistic")])
+    assert algorithm[0].AlgorithmName == "iFOD2"
+    assert algorithm[0].AlgorithmVersion == "3.0_RC3-166-gcac05b6f"
+    assert ([code(c) for c in trackset.DiffusionModelCodeSequence] ==
+            [("113238", "DCM", "Spherical Deconvolution")])
+
+    anatomy = trackset.TrackSetAnatomicalTypeCodeSequence
+    assert ([code(c) for c in anatomy] ==
+            [("389080008", "SCT",
+              "White matter of brain and spinal cord")])
+    assert "AnatomicRegionModifierSequence" not in anatomy[0]
+    assert "PrimaryAnatomicStructureModifierSequence" not in anatomy[0]
+
+
+def test_tract_follows_the_images_in_series_order_without_references(
+        workup_output):
+    tract = pydicom.dcmread(
+        os.path.join(workup_output, "Left_PT_final", "TR_00.dcm"))
+    image = read_series(os.path.join(workup_output, "T1brain"))[0]
+
+    # As importTractography numbers them: images 1, 2, ... and the
+    # n'th Tract (from 0) after k images is 777 + n + k + 10
+    assert image.SeriesNumber == 1
+    assert tract.SeriesNumber == 788
+    assert tract.SeriesDescription == "Left_PT_final"
+    # Tracts are made from .tck files, not from dicom images, so the
+    # Type 1C Referenced Instance Sequence must be absent
+    assert "ReferencedInstanceSequence" not in tract
+    assert "ReferencedSeriesSequence" not in tract
+
+
+def dciodvfy_errors(dcmfile):
+    """Error lines dciodvfy reports for a dicom file"""
+    result = subprocess.run(["dciodvfy", "-new", str(dcmfile)],
+                            capture_output=True, text=True)
+    report = (result.stdout + result.stderr).splitlines()
+    return [line for line in report if line.startswith("Error")]
+
+
+@pytest.mark.skipif(shutil.which("dciodvfy") is None,
+                    reason="dciodvfy (dicom3tools) is not installed")
+def test_tractography_results_conforms_to_the_standard(workup_output):
+    tract = os.path.join(workup_output, "Left_PT_final", "TR_00.dcm")
+    assert dciodvfy_errors(tract) == []
+
+
+def test_workup_rejects_colour_reference_image_before_any_output(tmp_path):
+    outdir = tmp_path / "out"
+    with pytest.raises(karawun.karawun.ColourReferenceImage):
+        karawun.workup_to_dicom_study(
+            origdcm=TEMPLATE_DCM,
+            niftifiles=[os.path.join(TRACTOGRAPHY, nii) for nii in
+                        ['T1brain_words.nii.gz', 'T1brain.nii.gz']],
+            tckfiles=[os.path.join(TRACTOGRAPHY, 'Left_PT_final.tck')],
+            labelfiles=None,
+            destdir=str(outdir))
+    assert_no_output(outdir)
+
+
+def test_workup_rejects_unmatched_label_image_before_any_output(tmp_path):
+    # words.nii.gz matches T1brain_words' geometry, not FAbrain's
+    outdir = tmp_path / "out"
+    with pytest.raises(karawun.RawToLabelImMismatch):
+        karawun.workup_to_dicom_study(
+            origdcm=TEMPLATE_DCM,
+            niftifiles=[os.path.join(TRACTOGRAPHY, 'FAbrain.nii.gz')],
+            tckfiles=[os.path.join(TRACTOGRAPHY, 'Left_PT_final.tck')],
+            labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
+            destdir=str(outdir))
+    assert_no_output(outdir)
+
+
+def test_workup_writes_label_image_matching_a_colour_image(tmp_path):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, nii) for nii in
+                    ['FAbrain.nii.gz', 'T1brain_words.nii.gz']],
+        tckfiles=None,
+        labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
+        destdir=str(tmp_path))
+    colour = read_series(os.path.join(tmp_path, "T1brain_words"))
+    seg = pydicom.dcmread(os.path.join(tmp_path, "words", "LB.dcm"))
+    assert (seg.ReferencedSeriesSequence[0].SeriesInstanceUID ==
+            colour[0].SeriesInstanceUID)
+
+
+WORKUP_TO_DICOM_CLI = (
+    "import sys; from karawun.commandline import "
+    "workup_to_dicom_cl; sys.exit(workup_to_dicom_cl())")
+
+
+def run_workup_to_dicom_cli(args):
+    """Run the workupToDicom command line in a subprocess"""
+    return subprocess.run(
+        [sys.executable, "-c", WORKUP_TO_DICOM_CLI] + args,
+        capture_output=True, text=True)
+
+
+def test_workup_to_dicom_cli_converts_images_and_tracts(tmp_path):
+    outdir = tmp_path / "out"
+    result = run_workup_to_dicom_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(outdir),
+         "-n", os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'),
+         "-t", os.path.join(TRACTOGRAPHY, 'Left_PT_final.tck')])
+    assert result.returncode == 0, result.stdout + result.stderr
+    tract = pydicom.dcmread(outdir / "Left_PT_final" / "TR_00.dcm")
+    assert tract.SOPClassUID == TRACTOGRAPHY_RESULTS_STORAGE
+    assert len(list((outdir / "T1brain").iterdir())) > 0
+
+
+def test_workup_to_dicom_cli_reports_errors_without_traceback(tmp_path):
+    result = run_workup_to_dicom_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(tmp_path / "out"), "-n"] +
+        [os.path.join(TRACTOGRAPHY, nii) for nii in
+         ['T1brain_words.nii.gz', 'T1brain.nii.gz']])
+    assert result.returncode != 0
+    assert "Reference image" in result.stdout
+    assert len(result.stdout.strip().splitlines()) == 1
+    assert "Traceback" not in result.stdout + result.stderr

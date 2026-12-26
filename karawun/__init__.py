@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from .karawun import import_tractography_study  # noqa: F401
+from .karawun import workup_to_dicom_study      # noqa: F401
 from .karawun import fix_dwi_shell              # noqa: F401
 from .karawun import append_tractography_study  # noqa: F401
 from .karawun import append_imaging_study       # noqa: F401

@@ -33,5 +33,6 @@ setup(
     install_requires=["numpy>=2.3",
                       "pydicom==3.0.2",
                       "SimpleITK>=2.5.5"],
-    entry_points={'console_scripts': ['importTractography = karawun.commandline:import_tractography_cl']}
+    entry_points={'console_scripts': ['importTractography = karawun.commandline:import_tractography_cl',
+                                      'workupToDicom = karawun.commandline:workup_to_dicom_cl']}
 )

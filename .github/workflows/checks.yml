@@ -43,6 +43,11 @@ jobs:
         python -m pip install --upgrade pip
         pip install flake8 pytest
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+    - name: Install dicom3tools (dciodvfy conformance checks)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y dicom3tools
     - name: Lint with flake8
       run: |
         # stop the build if there are Python syntax errors or undefined names

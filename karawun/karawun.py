@@ -38,6 +38,7 @@ import os.path
 import re
 import struct
 import glob
+import importlib.resources
 from . import ciedicom
 #  Constants that brainlab uses in the streamline files - not sure
 #  if they are important or not
@@ -1073,6 +1074,15 @@ class GreyscaleEncoding:
         mf.PixelRepresentation = 0
 
 
+def srgb_icc_profile():
+    """
+    :return: bytes of the sRGB ICC profile bundled with karawun
+             (colord's, CC0: see data/sRGB.icc.LICENSE)
+    """
+    return importlib.resources.files('karawun').joinpath(
+        'data', 'sRGB.icc').read_bytes()
+
+
 class ColourEncoding:
     """
     How the pixels of a Colour image are stored: 3 interleaved 8-bit
@@ -1093,8 +1103,29 @@ class ColourEncoding:
         """
         self.image = image
 
-    # Colour images are not yet written as multiframe images
-    multiframe_sop_class = None
+    # Enhanced MR Color Image Storage
+    multiframe_sop_class = '1.2.840.10008.5.1.4.1.1.4.3'
+
+    def set_multiframe_tags(self, mf, shared):
+        """
+        Set the pixel encoding tags of a multiframe image: RGB values
+        stored as they are, so there is no Pixel Value Transformation.
+        :param mf: pydicom dataset, modified in place
+        :param shared: its shared functional group, modified in place
+        """
+        shared.MRImageFrameTypeSequence[0].PixelPresentation = "TRUE_COLOR"
+        mf.PixelPresentation = "TRUE_COLOR"
+        mf.PresentationLUTShape = "IDENTITY"
+        # The RGB values are taken to be sRGB
+        mf.ICCProfile = srgb_icc_profile()
+        mf.ColorSpace = "SRGB"
+        mf.SamplesPerPixel = 3
+        mf.PhotometricInterpretation = "RGB"
+        mf.PlanarConfiguration = 0
+        mf.BitsAllocated = 8
+        mf.BitsStored = 8
+        mf.HighBit = 7
+        mf.PixelRepresentation = 0
 
     def set_slice_tags(self, thisslice):
         """
@@ -1266,7 +1297,8 @@ def write_multiframe_image(encoding, geometry, t1d, outfile,
     """
     Write an image as one multiframe dicom file, one frame per slice
     of the single-frame form.
-    :param encoding: GreyscaleEncoding of the image
+    :param encoding: GreyscaleEncoding (written as Enhanced MR) or
+                     ColourEncoding (Enhanced MR Color) of the image
     :param geometry: SliceGeometry of the image
     :param t1d: pydicom dataset with the patient, study and series tags
     :param outfile: (string) target filename
@@ -1397,8 +1429,7 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
                  dicoms in a common space
     :param SeriesNum: (int) unique within a study - helps identify
                   files in a series
-    :param multiframe: write the image as one multiframe file, MF.dcm,
-                  if its encoding supports it (greyscale images)
+    :param multiframe: write the image as one multiframe file, MF.dcm
     :return: dictionary of list of strings containing InstanceUIDs for
         constructing other dicoms, the dicom
         structure containing the common parts, and nifti details
@@ -1448,7 +1479,7 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
     # Create the output folder
     os.makedirs(outdir, exist_ok=True)
 
-    if multiframe and encoding.multiframe_sop_class is not None:
+    if multiframe:
         outfile = os.path.join(outdir, "MF.dcm")
         SOPlist = [write_multiframe_image(encoding, geometry, t1d, outfile,
                                           FrameUID=FrameUID)]
@@ -2833,9 +2864,9 @@ def workup_to_dicom_study(origdcm, niftifiles,
     :param StudyUID: a study id. New one will be created if none.
     :param FrameUID: a frame of reference id. New one created
     if none.
-    :param multiframe: write each greyscale image as one Enhanced MR
-    multiframe file, <image name>/MF.dcm (Colour images are still
-    written as single-frame series)
+    :param multiframe: write each image as one multiframe file,
+    <image name>/MF.dcm: Enhanced MR for greyscale images, Enhanced MR
+    Color for Colour images
     :return: [image output folders, tract output files]
     """
     # Check inputs before writing anything

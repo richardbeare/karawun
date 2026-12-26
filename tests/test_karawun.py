@@ -997,3 +997,149 @@ def test_workup_to_dicom_cli_multiframe_flag_writes_multiframe_images(
          "-n", os.path.join(TRACTOGRAPHY, 'FAbrain.nii.gz')])
     assert result.returncode == 0, result.stdout + result.stderr
     assert os.listdir(outdir / "FAbrain") == ["MF.dcm"]
+
+
+ENHANCED_MR_COLOR_IMAGE_STORAGE = "1.2.840.10008.5.1.4.1.1.4.3"
+# Greyscale and Colour images mixed, after the greyscale Reference image
+MIXED_IMAGES = ['T1brain', 'FAbrain', 'T1brain_words', 'rgb24_coronal']
+COLOUR_IMAGES = ['T1brain_words', 'rgb24_coronal']
+
+
+def convert_mixed_images(outdir, multiframe):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, name + '.nii.gz')
+                    for name in MIXED_IMAGES],
+        tckfiles=None, labelfiles=None, destdir=str(outdir),
+        multiframe=multiframe)
+    return outdir
+
+
+@pytest.fixture(scope="module")
+def single_frame_mixed(tmp_path_factory):
+    return convert_mixed_images(tmp_path_factory.mktemp("single_mixed"),
+                                False)
+
+
+@pytest.fixture(scope="module")
+def multiframe_mixed(tmp_path_factory):
+    return convert_mixed_images(tmp_path_factory.mktemp("multi_mixed"), True)
+
+
+@pytest.mark.parametrize("name", COLOUR_IMAGES)
+def test_colour_image_becomes_one_enhanced_mr_color_file(
+        single_frame_mixed, multiframe_mixed, name):
+    assert os.listdir(multiframe_mixed / name) == ["MF.dcm"]
+    mf = pydicom.dcmread(multiframe_mixed / name / "MF.dcm")
+    slices = read_series(single_frame_mixed / name)
+
+    assert mf.SOPClassUID == ENHANCED_MR_COLOR_IMAGE_STORAGE
+    assert (mf.file_meta.MediaStorageSOPClassUID ==
+            ENHANCED_MR_COLOR_IMAGE_STORAGE)
+    assert mf.ImageType[0] == "DERIVED"
+    assert mf.SamplesPerPixel == 3
+    assert mf.PhotometricInterpretation == "RGB"
+    assert mf.PlanarConfiguration == 0
+    assert (mf.BitsAllocated, mf.BitsStored, mf.HighBit) == (8, 8, 7)
+    assert mf.PixelRepresentation == 0
+    shared = mf.SharedFunctionalGroupsSequence[0]
+    assert "PixelValueTransformationSequence" not in shared
+    # TRUE_COLOR: RGB pixels (COLOR would mean a supplemental palette)
+    assert (shared.MRImageFrameTypeSequence[0].PixelPresentation ==
+            "TRUE_COLOR")
+    assert mf.NumberOfFrames == len(slices)
+    assert mf.SeriesNumber == slices[0].SeriesNumber
+
+
+@pytest.mark.parametrize("name", COLOUR_IMAGES)
+def test_colour_multiframe_geometry_matches_the_single_frame_slices(
+        single_frame_mixed, multiframe_mixed, name):
+    mf = pydicom.dcmread(multiframe_mixed / name / "MF.dcm")
+    slices = read_series(single_frame_mixed / name)
+
+    shared = mf.SharedFunctionalGroupsSequence[0]
+    assert (floats(shared.PlaneOrientationSequence[0]
+                   .ImageOrientationPatient) ==
+            floats(slices[0].ImageOrientationPatient))
+    assert (floats(shared.PixelMeasuresSequence[0].PixelSpacing) ==
+            floats(slices[0].PixelSpacing))
+    assert (float(shared.PixelMeasuresSequence[0].SliceThickness) ==
+            float(slices[0].SliceThickness))
+    frames = mf.PerFrameFunctionalGroupsSequence
+    assert len(frames) == len(slices)
+    for frame, ds in zip(frames, slices):
+        assert (floats(frame.PlanePositionSequence[0].ImagePositionPatient)
+                == floats(ds.ImagePositionPatient))
+    assert (mf.Rows, mf.Columns) == (slices[0].Rows, slices[0].Columns)
+
+
+def test_colour_multiframe_pixels_are_the_nifti_voxels(multiframe_mixed):
+    # T1brain_words is isotropic, so frames run along x (sagittal):
+    # its voxel array is indexed [z, y, x, rgb]
+    mf = pydicom.dcmread(multiframe_mixed / "T1brain_words" / "MF.dcm")
+    voxels = sitk.GetArrayFromImage(sitk.ReadImage(
+        os.path.join(TRACTOGRAPHY, 'T1brain_words.nii.gz')))
+    frames = mf.pixel_array
+    assert frames.shape == (176, 189, 282, 3)
+    for idx in [0, 60, 88, 120, 175]:
+        np.testing.assert_array_equal(frames[idx], voxels[:, :, idx, :])
+
+    # rgb24_coronal: frame j holds voxels (i, j, k) at row k, column i,
+    # coloured (10i + 1, 10j + 2, 10k + 3)
+    rgb24 = pydicom.dcmread(
+        multiframe_mixed / "rgb24_coronal" / "MF.dcm").pixel_array
+    assert rgb24.shape == (3, 5, 4, 3)
+    np.testing.assert_array_equal(rgb24[0, 4, 0], [1, 2, 43])
+    np.testing.assert_array_equal(rgb24[1, 3, 2], [21, 12, 33])
+    np.testing.assert_array_equal(rgb24[2, 0, 3], [31, 22, 3])
+
+
+def icc_description(profile):
+    """The text of an ICC profile's 'desc' tag (ICC v2 or v4)"""
+    count = int.from_bytes(profile[128:132], "big")
+    for n in range(count):
+        entry = profile[132 + 12 * n:144 + 12 * n]
+        if entry[0:4] == b"desc":
+            offset = int.from_bytes(entry[4:8], "big")
+            tag = profile[offset:]
+            if tag[0:4] == b"mluc":
+                length = int.from_bytes(tag[20:24], "big")
+                start = int.from_bytes(tag[24:28], "big")
+                return tag[start:start + length].decode("utf-16-be")
+            length = int.from_bytes(tag[8:12], "big")
+            return tag[12:12 + length].rstrip(b"\0").decode("latin-1")
+    return None
+
+
+@pytest.mark.parametrize("name", COLOUR_IMAGES)
+def test_colour_multiframe_embeds_an_srgb_icc_profile(multiframe_mixed,
+                                                      name):
+    mf = pydicom.dcmread(multiframe_mixed / name / "MF.dcm")
+    profile = bytes(mf.ICCProfile)
+    # ICC.1 header: declared size, 'acsp' signature, RGB data in XYZ
+    assert int.from_bytes(profile[0:4], "big") <= len(profile)
+    assert profile[36:40] == b"acsp"
+    assert profile[16:20] == b"RGB "
+    assert profile[20:24] == b"XYZ "
+    assert "sRGB" in icc_description(profile)
+
+
+def test_greyscale_and_colour_multiframe_images_share_study_and_frame(
+        multiframe_mixed):
+    files = {name: pydicom.dcmread(multiframe_mixed / name / "MF.dcm")
+             for name in MIXED_IMAGES}
+    assert [files[name].SOPClassUID for name in MIXED_IMAGES] == [
+        ENHANCED_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE,
+        ENHANCED_MR_COLOR_IMAGE_STORAGE, ENHANCED_MR_COLOR_IMAGE_STORAGE]
+    assert len({f.StudyInstanceUID for f in files.values()}) == 1
+    assert len({f.FrameOfReferenceUID for f in files.values()}) == 1
+    assert len({f.SeriesInstanceUID for f in files.values()}) == 4
+    assert [files[name].SeriesNumber for name in MIXED_IMAGES] == [1, 2, 3, 4]
+
+
+@pytest.mark.skipif(shutil.which("dciodvfy") is None,
+                    reason="dciodvfy (dicom3tools) is not installed")
+@pytest.mark.parametrize("name", COLOUR_IMAGES)
+def test_enhanced_mr_color_image_conforms_to_the_standard(
+        multiframe_mixed, name):
+    assert dciodvfy_errors(multiframe_mixed / name / "MF.dcm") == []

@@ -1,0 +1,10 @@
+sRGB.icc: sRGB ICC profile (ICC v4.4) from colord (data/profiles/sRGB.icc),
+copied from the Debian/Ubuntu colord-data package.
+
+Copyright: (c) 2012 Richard Hughes
+License: CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/)
+The profile's own copyright tag reads: "This profile is free of known
+copyright restrictions".
+
+Karawun embeds it, unchanged, as the ICC Profile of Enhanced MR Color
+images.

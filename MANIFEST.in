@@ -1,2 +1,4 @@
 include versioneer.py
 include karawun/_version.py
+include karawun/data/sRGB.icc
+include karawun/data/sRGB.icc.LICENSE

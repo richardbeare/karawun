@@ -14,6 +14,7 @@ setup(
     packages=['karawun'],
     python_requires='>=3.14',
     package_dir={'karawun': 'karawun'},
+    package_data={'karawun': ['data/sRGB.icc', 'data/sRGB.icc.LICENSE']},
     url='https://developmentalimagingmcri.github.io/karawun/',
     license='Apache License, Version 2.0',
     author='Richard Beare',

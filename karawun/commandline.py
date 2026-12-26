@@ -99,8 +99,9 @@ def mk_parser(description, multiframe=False):
         parser.add_argument("--multiframe",
                             action='store_true',
                             required=False,
-                            help="write each greyscale nifti image as one "
-                                 "Enhanced MR multiframe file")
+                            help="write each nifti image as one "
+                                 "multiframe file: Enhanced MR, or "
+                                 "Enhanced MR Color for colour images")
     return parser
 
 

@@ -846,3 +846,154 @@ def test_tracts_are_coloured_from_the_palette_in_input_order(tmp_path):
     assert colours[29] == [33569, 43789, 38212]
     assert colours[30] == colours[29]
     assert colours[28] != colours[29]
+
+
+# Multiframe images
+ENHANCED_MR_IMAGE_STORAGE = "1.2.840.10008.5.1.4.1.1.4.1"
+# Slices along: x (isotropic, fewest slices), z, and file axis 1
+GREYSCALE_IMAGES = ['T1brain', 'FAbrain', 'FAbrain_reoriented']
+
+
+def convert_workup_images(outdir, multiframe):
+    karawun.workup_to_dicom_study(
+        origdcm=TEMPLATE_DCM,
+        niftifiles=[os.path.join(TRACTOGRAPHY, name + '.nii.gz')
+                    for name in GREYSCALE_IMAGES],
+        tckfiles=None, labelfiles=None, destdir=str(outdir),
+        multiframe=multiframe)
+    return outdir
+
+
+@pytest.fixture(scope="module")
+def single_frame_images(tmp_path_factory):
+    return convert_workup_images(tmp_path_factory.mktemp("single"), False)
+
+
+@pytest.fixture(scope="module")
+def multiframe_images(tmp_path_factory):
+    return convert_workup_images(tmp_path_factory.mktemp("multi"), True)
+
+
+@pytest.mark.parametrize("name", GREYSCALE_IMAGES)
+def test_greyscale_image_becomes_one_enhanced_mr_file(
+        single_frame_images, multiframe_images, name):
+    assert os.listdir(multiframe_images / name) == ["MF.dcm"]
+    mf = pydicom.dcmread(multiframe_images / name / "MF.dcm")
+    slices = read_series(single_frame_images / name)
+
+    assert mf.SOPClassUID == ENHANCED_MR_IMAGE_STORAGE
+    assert mf.file_meta.MediaStorageSOPClassUID == ENHANCED_MR_IMAGE_STORAGE
+    assert mf.Modality == "MR"
+    assert mf.ImageType[0] == "DERIVED"
+    assert mf.SamplesPerPixel == 1
+    assert mf.PhotometricInterpretation == "MONOCHROME2"
+    assert (mf.BitsAllocated, mf.BitsStored, mf.HighBit) == (16, 16, 15)
+    assert mf.PixelRepresentation == 0
+    assert mf.NumberOfFrames == len(slices)
+    assert (mf.Rows, mf.Columns) == (slices[0].Rows, slices[0].Columns)
+    # Same series and frame of reference as the single-frame form
+    assert mf.SeriesNumber == slices[0].SeriesNumber
+    assert mf.SeriesDescription == name
+    assert mf.FrameOfReferenceUID
+    reference = pydicom.dcmread(multiframe_images / "T1brain" / "MF.dcm")
+    assert mf.FrameOfReferenceUID == reference.FrameOfReferenceUID
+    assert mf.StudyInstanceUID == reference.StudyInstanceUID
+
+
+def floats(values):
+    return [float(v) for v in values]
+
+
+@pytest.mark.parametrize("name", GREYSCALE_IMAGES)
+def test_multiframe_geometry_matches_the_single_frame_slices(
+        single_frame_images, multiframe_images, name):
+    mf = pydicom.dcmread(multiframe_images / name / "MF.dcm")
+    slices = read_series(single_frame_images / name)
+
+    shared = mf.SharedFunctionalGroupsSequence[0]
+    orientation = shared.PlaneOrientationSequence[0]
+    measures = shared.PixelMeasuresSequence[0]
+    for ds in slices:
+        assert (floats(orientation.ImageOrientationPatient) ==
+                floats(ds.ImageOrientationPatient))
+        assert floats(measures.PixelSpacing) == floats(ds.PixelSpacing)
+        assert float(measures.SliceThickness) == float(ds.SliceThickness)
+
+    frames = mf.PerFrameFunctionalGroupsSequence
+    assert len(frames) == len(slices)
+    for frame, ds in zip(frames, slices):
+        assert (floats(frame.PlanePositionSequence[0].ImagePositionPatient)
+                == floats(ds.ImagePositionPatient))
+
+
+@pytest.mark.parametrize("name", GREYSCALE_IMAGES)
+def test_multiframe_pixels_and_rescale_match_the_single_frame_slices(
+        single_frame_images, multiframe_images, name):
+    mf = pydicom.dcmread(multiframe_images / name / "MF.dcm")
+    slices = read_series(single_frame_images / name)
+
+    frames = mf.pixel_array
+    assert frames.shape[0] == len(slices)
+    for frame, ds in zip(frames, slices):
+        np.testing.assert_array_equal(frame, ds.pixel_array)
+
+    rescale = (mf.SharedFunctionalGroupsSequence[0]
+               .PixelValueTransformationSequence[0])
+    assert float(rescale.RescaleSlope) == float(slices[0].RescaleSlope)
+    assert (float(rescale.RescaleIntercept) ==
+            float(slices[0].RescaleIntercept))
+    assert rescale.RescaleType == slices[0].RescaleType
+
+
+def test_multiframe_image_describes_brain_frames(multiframe_images):
+    mf = pydicom.dcmread(multiframe_images / "FAbrain" / "MF.dcm")
+    shared = mf.SharedFunctionalGroupsSequence[0]
+
+    anatomy = shared.FrameAnatomySequence[0]
+    assert ([code(c) for c in anatomy.AnatomicRegionSequence] ==
+            [("12738006", "SCT", "Brain")])
+    assert anatomy.FrameLaterality == "B"
+    frame_type = shared.MRImageFrameTypeSequence[0]
+    assert frame_type.FrameType[0] == "DERIVED"
+    assert frame_type.PixelPresentation == "MONOCHROME"
+
+    # Frames are ordered by their in-stack position, 1, 2, ...
+    contents = [frame.FrameContentSequence[0]
+                for frame in mf.PerFrameFunctionalGroupsSequence]
+    assert ([c.InStackPositionNumber for c in contents] ==
+            list(range(1, mf.NumberOfFrames + 1)))
+    assert len(mf.DimensionOrganizationSequence) == 1
+    assert len(mf.DimensionIndexSequence) > 0
+    assert mf.Manufacturer and mf.ManufacturerModelName
+    assert mf.DeviceSerialNumber and mf.SoftwareVersions
+
+
+@pytest.mark.skipif(shutil.which("dciodvfy") is None,
+                    reason="dciodvfy (dicom3tools) is not installed")
+@pytest.mark.parametrize("name", GREYSCALE_IMAGES)
+def test_enhanced_mr_image_conforms_to_the_standard(multiframe_images, name):
+    assert dciodvfy_errors(multiframe_images / name / "MF.dcm") == []
+
+
+def test_label_images_with_multiframe_are_refused_before_any_output(
+        tmp_path):
+    # Until label images can refer to multiframe images (ticket 08)
+    outdir = tmp_path / "out"
+    with pytest.raises(NotImplementedError):
+        karawun.workup_to_dicom_study(
+            origdcm=TEMPLATE_DCM,
+            niftifiles=[os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz')],
+            tckfiles=None,
+            labelfiles=[os.path.join(TRACTOGRAPHY, 'words.nii.gz')],
+            destdir=str(outdir), multiframe=True)
+    assert_no_output(outdir)
+
+
+def test_workup_to_dicom_cli_multiframe_flag_writes_multiframe_images(
+        tmp_path):
+    outdir = tmp_path / "out"
+    result = run_workup_to_dicom_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(outdir), "--multiframe",
+         "-n", os.path.join(TRACTOGRAPHY, 'FAbrain.nii.gz')])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert os.listdir(outdir / "FAbrain") == ["MF.dcm"]

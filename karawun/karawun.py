@@ -1046,6 +1046,32 @@ class GreyscaleEncoding:
         if "PlanarConfiguration" in thisslice:
             del thisslice.PlanarConfiguration
 
+    # Enhanced MR Image Storage
+    multiframe_sop_class = '1.2.840.10008.5.1.4.1.1.4.1'
+
+    def set_multiframe_tags(self, mf, shared):
+        """
+        Set the pixel encoding tags of a multiframe image.
+        :param mf: pydicom dataset, modified in place
+        :param shared: its shared functional group, modified in place
+        """
+        # The same scaling as each single-frame slice
+        transformation = pydi.Dataset()
+        transformation.RescaleIntercept = self.rescale_intercept
+        transformation.RescaleSlope = self.rescale_slope
+        transformation.RescaleType = "US"
+        shared.PixelValueTransformationSequence = pydi.Sequence(
+            [transformation])
+        shared.MRImageFrameTypeSequence[0].PixelPresentation = "MONOCHROME"
+        mf.PixelPresentation = "MONOCHROME"
+        mf.PresentationLUTShape = "IDENTITY"
+        mf.SamplesPerPixel = 1
+        mf.PhotometricInterpretation = "MONOCHROME2"
+        mf.BitsAllocated = 16
+        mf.BitsStored = 16
+        mf.HighBit = 15
+        mf.PixelRepresentation = 0
+
 
 class ColourEncoding:
     """
@@ -1066,6 +1092,9 @@ class ColourEncoding:
         :param image: 3 component, 8-bit unsigned, 3D SimpleITK image
         """
         self.image = image
+
+    # Colour images are not yet written as multiframe images
+    multiframe_sop_class = None
 
     def set_slice_tags(self, thisslice):
         """
@@ -1232,9 +1261,128 @@ def write_single_frame_series(encoding, geometry, t1d, dcmprefix, outdir,
     return SOPlist, filenames
 
 
+def write_multiframe_image(encoding, geometry, t1d, outfile,
+                           FrameUID=None):
+    """
+    Write an image as one multiframe dicom file, one frame per slice
+    of the single-frame form.
+    :param encoding: GreyscaleEncoding of the image
+    :param geometry: SliceGeometry of the image
+    :param t1d: pydicom dataset with the patient, study and series tags
+    :param outfile: (string) target filename
+    :param FrameUID: (string) a UID that should be common for all
+                 dicoms in a common space
+    :return: the SOP instance UID of the file
+    """
+    mf = pydi.Dataset()
+    mf = dicom_patient_stuff(mf, t1d)
+    mf.file_meta = mk_file_meta()
+    mf.file_meta.MediaStorageSOPClassUID = encoding.multiframe_sop_class
+    mf.SOPInstanceUID = mf.file_meta.MediaStorageSOPInstanceUID
+    mf.SOPClassUID = mf.file_meta.MediaStorageSOPClassUID
+    mf.AccessionNumber = ''
+    mf.Modality = 'MR'
+    # As the scan the template dicom comes from
+    mf.PatientPosition = t1d.get('PatientPosition', '')
+    mf.PositionReferenceIndicator = ''
+    mf.Manufacturer = Manufacturer
+    mf.ManufacturerModelName = ManufacturerModelName
+    mf.DeviceSerialNumber = DeviceSerialNumber
+    mf.SoftwareVersions = SoftwareVersions
+    mf.SeriesInstanceUID = t1d.SeriesInstanceUID
+    mf.SeriesNumber = t1d.SeriesNumber
+    mf.SeriesDescription = t1d.SeriesDescription
+    modification_time = time.strftime("%H%M%S", time.localtime())
+    modification_date = time.strftime("%Y%m%d", time.localtime())
+    mf.SeriesDate = modification_date
+    mf.SeriesTime = modification_time
+    mf.ContentDate = modification_date
+    mf.ContentTime = modification_time
+    mf.InstanceNumber = 1
+    # DERIVED: made from nifti images, so no acquisition details
+    mf.ImageType = ["DERIVED", "PRIMARY", "VOLUME", "NONE"]
+    mf.ContentQualification = "RESEARCH"
+    # Required by dciodvfy. The safety standard the source scans were
+    # acquired under isn't known from a nifti, so none is claimed
+    mf.ApplicableSafetyStandardAgency = "UNKNOWN"
+    mf.BurnedInAnnotation = "NO"
+    mf.LossyImageCompression = "00"
+    mf.AcquisitionContextSequence = pydi.Sequence([])
+    # Image level copies of the shared MR Image Frame Type values
+    mf.VolumetricProperties = "VOLUME"
+    mf.VolumeBasedCalculationTechnique = "NONE"
+    mf.ComplexImageComponent = "MAGNITUDE"
+    mf.AcquisitionContrast = "UNKNOWN"
+    if FrameUID is not None:
+        mf.FrameOfReferenceUID = FrameUID
+
+    shared = pydi.Dataset()
+    measures = pydi.Dataset()
+    measures.PixelSpacing = geometry.pixel_spacing
+    measures.SliceThickness = geometry.slice_thickness
+    shared.PixelMeasuresSequence = pydi.Sequence([measures])
+    orientation = pydi.Dataset()
+    orientation.ImageOrientationPatient = geometry.orientation
+    shared.PlaneOrientationSequence = pydi.Sequence([orientation])
+    anatomy = pydi.Dataset()
+    anatomy.AnatomicRegionSequence = pydi.Sequence([mk_code(*BRAIN)])
+    anatomy.FrameLaterality = "B"
+    shared.FrameAnatomySequence = pydi.Sequence([anatomy])
+    frame_type = pydi.Dataset()
+    frame_type.FrameType = mf.ImageType
+    for keyword in ["VolumetricProperties", "VolumeBasedCalculationTechnique",
+                    "ComplexImageComponent", "AcquisitionContrast"]:
+        setattr(frame_type, keyword, getattr(mf, keyword))
+    shared.MRImageFrameTypeSequence = pydi.Sequence([frame_type])
+    mf.SharedFunctionalGroupsSequence = pydi.Sequence([shared])
+
+    # Frames form one stack, in slice order
+    organisation = dcm_uuid()
+    mf.DimensionOrganizationType = "3D"
+    dim_org = pydi.Dataset()
+    dim_org.DimensionOrganizationUID = organisation
+    mf.DimensionOrganizationSequence = pydi.Sequence([dim_org])
+
+    def dimension(pointer):
+        index = pydi.Dataset()
+        index.DimensionOrganizationUID = organisation
+        index.DimensionIndexPointer = pydi.tag.Tag(pointer)
+        index.FunctionalGroupPointer = pydi.tag.Tag("FrameContentSequence")
+        return index
+
+    mf.DimensionIndexSequence = pydi.Sequence(
+        [dimension("StackID"), dimension("InStackPositionNumber")])
+
+    def frame_groups(i):
+        frame = pydi.Dataset()
+        content = pydi.Dataset()
+        content.StackID = "1"
+        content.InStackPositionNumber = i + 1
+        content.DimensionIndexValues = [1, i + 1]
+        frame.FrameContentSequence = pydi.Sequence([content])
+        position = pydi.Dataset()
+        position.ImagePositionPatient = geometry.slice_position(i)
+        frame.PlanePositionSequence = pydi.Sequence([position])
+        return frame
+
+    mf.PerFrameFunctionalGroupsSequence = pydi.Sequence(
+        [frame_groups(i) for i in range(geometry.slice_count)])
+
+    encoding.set_multiframe_tags(mf, shared)
+    mf.NumberOfFrames = geometry.slice_count
+    mf.Rows = geometry.rows
+    mf.Columns = geometry.columns
+    mf.PixelData = b''.join(
+        geometry.slice_pixels(encoding.image, i).tobytes()
+        for i in range(geometry.slice_count))
+
+    pydi.filewriter.dcmwrite(outfile, mf, enforce_file_format=True)
+    return mf.SOPInstanceUID
+
+
 def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
                         Description=None, StudyUID=None, FrameUID=None,
-                        SeriesNum=None):
+                        SeriesNum=None, multiframe=False):
     """:param niftifile: (string) path to nifti image
     :param dicomfile: (string) path to a dicom file - used to supply some
                    important tags
@@ -1249,6 +1397,8 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
                  dicoms in a common space
     :param SeriesNum: (int) unique within a study - helps identify
                   files in a series
+    :param multiframe: write the image as one multiframe file, MF.dcm,
+                  if its encoding supports it (greyscale images)
     :return: dictionary of list of strings containing InstanceUIDs for
         constructing other dicoms, the dicom
         structure containing the common parts, and nifti details
@@ -1298,8 +1448,14 @@ def sitk_nifti_to_dicom(niftifile, dicomfile, dcmprefix, outdir,
     # Create the output folder
     os.makedirs(outdir, exist_ok=True)
 
-    SOPlist, filenames = write_single_frame_series(
-        encoding, geometry, t1d, dcmprefix, outdir, FrameUID=FrameUID)
+    if multiframe and encoding.multiframe_sop_class is not None:
+        outfile = os.path.join(outdir, "MF.dcm")
+        SOPlist = [write_multiframe_image(encoding, geometry, t1d, outfile,
+                                          FrameUID=FrameUID)]
+        filenames = [outfile]
+    else:
+        SOPlist, filenames = write_single_frame_series(
+            encoding, geometry, t1d, dcmprefix, outdir, FrameUID=FrameUID)
 
     image = encoding.image
     return {'SOPlist': SOPlist, 'dcm': t1d,
@@ -1757,6 +1913,8 @@ TRACKING_METHOD_CODES = {
     'Tensor_Det': (DETERMINISTIC, SINGLE_TENSOR),
     'Tensor_Prob': (PROBABILISTIC, SINGLE_TENSOR),
 }
+# Multiframe images are described as Brain (CID 4)
+BRAIN = ("12738006", "SCT", "Brain")
 # Every Tract is coded as white matter (CID 7710); the real anatomy
 # is in the Track Set label
 WHITE_MATTER = ("389080008", "SCT", "White matter of brain and spinal cord")
@@ -2541,9 +2699,11 @@ def check_study_labels(niftifiles, labelfiles):
                 "geometry of any of the images")
 
 
-def convert_study_images(origdcm, niftifiles, destdir, StudyUID, FrameUID):
+def convert_study_images(origdcm, niftifiles, destdir, StudyUID, FrameUID,
+                         multiframe=False):
     """
-    Convert each nifti image to a single-frame dicom series.
+    Convert each nifti image to a single-frame dicom series, or with
+    multiframe to one multiframe file where supported.
     :return: (output folders, details of each converted image)
     """
     n_cn, n_dir = output_names(niftifiles, destdir)
@@ -2552,8 +2712,8 @@ def convert_study_images(origdcm, niftifiles, destdir, StudyUID, FrameUID):
                             dcmprefix="IM",
                             outdir=n_dir[idx], Description=n_cn[idx],
                             StudyUID=StudyUID, FrameUID=FrameUID,
-                            SeriesNum=idx + 1) for idx in
-        range(len(niftifiles))]
+                            SeriesNum=idx + 1, multiframe=multiframe)
+        for idx in range(len(niftifiles))]
     return n_dir, nidetails
 
 
@@ -2673,13 +2833,17 @@ def workup_to_dicom_study(origdcm, niftifiles,
     :param StudyUID: a study id. New one will be created if none.
     :param FrameUID: a frame of reference id. New one created
     if none.
-    :param multiframe: write each image as one multiframe file
-    (not yet supported, ignored)
+    :param multiframe: write each greyscale image as one Enhanced MR
+    multiframe file, <image name>/MF.dcm (Colour images are still
+    written as single-frame series)
     :return: [image output folders, tract output files]
     """
     # Check inputs before writing anything
     check_study_images(niftifiles)
     check_study_labels(niftifiles, labelfiles)
+    if multiframe and labelfiles:
+        raise NotImplementedError(
+            "label images can't yet be converted with multiframe images")
     for tckfile in tckfiles or []:
         check_tracking_method(tckfile)
 
@@ -2689,7 +2853,8 @@ def workup_to_dicom_study(origdcm, niftifiles,
         FrameUID = dcm_uuid()
 
     n_dir, nidetails = convert_study_images(origdcm, niftifiles, destdir,
-                                            StudyUID, FrameUID)
+                                            StudyUID, FrameUID,
+                                            multiframe=multiframe)
 
     t_dir = None
     if tckfiles is not None:

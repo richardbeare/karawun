@@ -98,6 +98,11 @@ class ColourReferenceImage(Error):
     pass
 
 
+class UnreadableTractFile(Error):
+    """Raised when a tract file isn't a readable mrtrix .tck file"""
+    pass
+
+
 class UnknownTrackingMethod(Error):
     """Raised when a tract file's tracking method is missing or has no
     known dicom codes"""
@@ -233,7 +238,11 @@ def fill_trackstruct(FID, trackStruct):
     pat = re.compile('^([a-z_]+): (.*)$')
 
     while True:
-        curLine = FID.readline().decode().rstrip()
+        rawLine = FID.readline()
+        if not rawLine:
+            raise UnreadableTractFile(
+                "{}: its header has no END line".format(FID.name))
+        curLine = rawLine.decode(errors='replace').rstrip()
         if curLine == "END":
             break
         else:
@@ -270,6 +279,10 @@ def fill_trackstruct(FID, trackStruct):
                                     'timestamp']:
                     trackStruct[curKeyword] = curValue[:]
                 elif curKeyword == 'datatype':
+                    if datatype_get_struct_strings(curValue) is None:
+                        raise UnreadableTractFile(
+                            "{}: can't read datatype '{}'".format(
+                                FID.name, curValue))
                     trackStruct['datatype'] = dict()
                     (
                         trackStruct['datatype']['letter'],
@@ -1968,8 +1981,50 @@ def read_tck_header(tckfile):
     :return: dict of header fields, as from load_trackfile
     """
     with open(tckfile, 'rb') as FID:
-        FID.readline()  # "mrtrix tracks"
+        if FID.readline().decode(errors='replace').rstrip() != \
+                'mrtrix tracks':
+            raise UnreadableTractFile(
+                tckfile + ": not an mrtrix tracks file (its first line "
+                "isn't 'mrtrix tracks')")
         return fill_trackstruct(FID, init_trackstruct())
+
+
+# Streamline point coordinates are floats; mrtrix writes no other kind
+TRACT_DATATYPES = ['Float32LE', 'Float32BE', 'Float64LE', 'Float64BE']
+
+
+def check_tract_readable(tckfile):
+    """
+    Check an mrtrix .tck file can be read in full, so a bad Tract is
+    found before anything is written.
+    :param tckfile: (string) mrtrix streamline file
+    """
+    header = read_tck_header(tckfile)
+    datatype = header['datatype']
+    if datatype is None:
+        raise UnreadableTractFile(tckfile + ": its header has no datatype")
+    datatype = structstrings_get_datatype(datatype['letter'],
+                                          datatype['endian'])
+    if datatype not in TRACT_DATATYPES:
+        raise UnreadableTractFile(
+            "{}: has datatype {}; streamline points must be one of {}".format(
+                tckfile, datatype, ", ".join(TRACT_DATATYPES)))
+    if 'dataoffset' not in header:
+        raise UnreadableTractFile(
+            tckfile + ": its header has no 'file: . <offset>' line")
+    datasize = os.path.getsize(tckfile) - header['dataoffset']
+    pointsize = 3 * header['datatype']['size']
+    if datasize <= 0 or datasize % pointsize != 0:
+        raise UnreadableTractFile(
+            "{}: its streamline data ({} bytes from offset {}) isn't a whole "
+            "number of {}-byte points".format(
+                tckfile, datasize, header['dataoffset'], pointsize))
+    points = np.fromfile(
+        tckfile, offset=header['dataoffset'],
+        dtype=header['datatype']['endian'] + header['datatype']['letter'])
+    # NaN and Inf triples separate and end the streamlines
+    if not np.isfinite(points.reshape(-1, 3)).all(axis=1).any():
+        raise UnreadableTractFile(tckfile + ": has no streamlines")
 
 
 def check_tracking_method(tckfile):
@@ -2001,7 +2056,8 @@ def mk_tracking_codes(trackset, tck):
     algorithm.AlgorithmFamilyCodeSequence = pydi.Sequence(
         [mk_code(*family)])
     algorithm.AlgorithmName = tck['method']
-    algorithm.AlgorithmVersion = tck['mrtrix_version']
+    # Algorithm Version is Type 1; a header without one says so
+    algorithm.AlgorithmVersion = tck['mrtrix_version'] or 'unknown'
     trackset.TrackingAlgorithmIdentificationSequence = pydi.Sequence(
         [algorithm])
     trackset.DiffusionModelCodeSequence = pydi.Sequence([mk_code(*model)])
@@ -2901,6 +2957,7 @@ def workup_to_dicom_study(origdcm, niftifiles,
     check_study_images(niftifiles)
     check_study_labels(niftifiles, labelfiles)
     for tckfile in tckfiles or []:
+        check_tract_readable(tckfile)
         check_tracking_method(tckfile)
 
     if StudyUID is None:

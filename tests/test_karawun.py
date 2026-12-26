@@ -235,11 +235,11 @@ IMPORT_TRACTOGRAPHY_CLI = (
     "import_tractography_cl; sys.exit(import_tractography_cl())")
 
 
-def run_import_tractography_cli(args):
+def run_import_tractography_cli(args, timeout=None):
     """Run the importTractography command line in a subprocess"""
     return subprocess.run(
         [sys.executable, "-c", IMPORT_TRACTOGRAPHY_CLI] + args,
-        capture_output=True, text=True)
+        capture_output=True, text=True, timeout=timeout)
 
 
 def assert_no_output(outdir):
@@ -724,32 +724,49 @@ def test_workup_to_dicom_cli_reports_errors_without_traceback(tmp_path):
 
 
 def write_tck(path, method, mrtrix_version="3.0.4",
-              streamlines=([[0, 0, 0], [1, 2, 3]],)):
+              streamlines=([[0, 0, 0], [1, 2, 3]],),
+              first_line="mrtrix tracks", datatype="Float32LE",
+              file_line=True, end=True, truncate=0):
     """
     Write a tiny mrtrix .tck file byte by byte, following the mrtrix
     format: a text header ending in END, then float32 x, y, z points,
     a NaN triple after each streamline and an Inf triple at the end.
     :param method: the header's method, or None to leave it out
+    :param mrtrix_version: the header's mrtrix_version, or None
+    :param first_line: the magic first line
+    :param datatype: the header's datatype, or None to leave it out
+    :param file_line: whether to write the "file: . <offset>" line
+    :param end: whether to end the header with END (if not, the file
+        stops after the header)
+    :param truncate: number of bytes to cut from the end of the file
     """
-    header = ["mrtrix tracks"]
+    header = [first_line]
     if method is not None:
         header.append("method: " + method)
-    header += ["mrtrix_version: " + mrtrix_version,
-               "datatype: Float32LE",
-               "count: " + str(len(streamlines))]
+    if mrtrix_version is not None:
+        header.append("mrtrix_version: " + mrtrix_version)
+    if datatype is not None:
+        header.append("datatype: " + datatype)
+    header.append("count: " + str(len(streamlines)))
+    text = "\n".join(header) + "\n"
+    if not end:
+        with open(path, "wb") as f:
+            f.write(text.encode())
+        return str(path)
     # The data starts after "file: . <offset>\nEND\n"; pad to a
     # fixed width so the offset doesn't change its own length
-    text = "\n".join(header) + "\n"
-    offset = len(text) + len("file: . 0000\nEND\n")
-    text += "file: . {:04d}\nEND\n".format(offset)
+    if file_line:
+        offset = len(text) + len("file: . 0000\nEND\n")
+        text += "file: . {:04d}\n".format(offset)
+    text += "END\n"
     data = []
     for streamline in streamlines:
         data += [p for point in streamline for p in point]
         data += [np.nan] * 3
     data += [np.inf] * 3
+    content = text.encode() + np.array(data, dtype='<f4').tobytes()
     with open(path, "wb") as f:
-        f.write(text.encode())
-        f.write(np.array(data, dtype='<f4').tobytes())
+        f.write(content[:len(content) - truncate])
     return str(path)
 
 
@@ -1252,3 +1269,65 @@ def test_workup_to_dicom_help_explains_the_standard_dicom_output():
                    # Brainlab users still need importTractography
                    "importtractography", "brainlab"]:
         assert phrase in help_text, phrase
+
+
+# Unreadable tract files are rejected before anything is written
+UNREADABLE_TRACT_FILES = {
+    "not_mrtrix_tracks": dict(first_line="mrtrix image"),
+    "header_without_end": dict(end=False),
+    "no_datatype": dict(datatype=None),
+    "unsupported_datatype": dict(datatype="Int16LE"),
+    "unparseable_datatype": dict(datatype="Complex"),
+    "no_file_offset": dict(file_line=False),
+    "data_cut_short": dict(truncate=2),
+    "no_data_after_header": dict(streamlines=(), truncate=12),
+    "no_streamlines": dict(streamlines=()),
+}
+
+
+@pytest.mark.parametrize("case", list(UNREADABLE_TRACT_FILES))
+def test_unreadable_tract_file_is_rejected_before_any_output(tmp_path, case):
+    good = write_tck(tmp_path / "good.tck", "iFOD2")
+    bad = write_tck(tmp_path / "broken.tck", "iFOD2",
+                    **UNREADABLE_TRACT_FILES[case])
+    outdir = tmp_path / "out"
+    with pytest.raises(karawun.UnreadableTractFile) as err:
+        convert_workup_tracts(outdir, [good, bad])
+    assert "broken.tck" in str(err.value)
+    assert_no_output(outdir)
+
+
+@pytest.mark.skipif(shutil.which("dciodvfy") is None,
+                    reason="dciodvfy (dicom3tools) not installed")
+def test_tract_without_mrtrix_version_has_unknown_algorithm_version(tmp_path):
+    tck = write_tck(tmp_path / "tract.tck", "iFOD2", mrtrix_version=None)
+    convert_workup_tracts(tmp_path / "out", [tck])
+    tract = tmp_path / "out" / "tract" / "TR_00.dcm"
+    algorithm = pydicom.dcmread(tract).TrackSetSequence[0]. \
+        TrackingAlgorithmIdentificationSequence[0]
+    assert algorithm.AlgorithmVersion == "unknown"
+    assert dciodvfy_errors(tract) == []
+
+
+def test_workup_to_dicom_cli_reports_unreadable_tract_file_in_one_line(
+        tmp_path):
+    bad = write_tck(tmp_path / "broken.tck", "iFOD2", end=False)
+    result = run_workup_to_dicom_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(tmp_path / "out"),
+         "-n", os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), "-t", bad])
+    assert result.returncode != 0
+    assert len(result.stdout.strip().splitlines()) == 1
+    assert "broken.tck" in result.stdout
+    assert "END" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_import_tractography_cli_stops_on_tract_header_without_end(tmp_path):
+    bad = write_tck(tmp_path / "broken.tck", "iFOD2", end=False)
+    result = run_import_tractography_cli(
+        ["-d", TEMPLATE_DCM, "-o", str(tmp_path / "out"),
+         "-n", os.path.join(TRACTOGRAPHY, 'T1brain.nii.gz'), "-t", bad],
+        timeout=60)
+    assert result.returncode != 0
+    assert "broken.tck" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
